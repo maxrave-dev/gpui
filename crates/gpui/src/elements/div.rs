@@ -1872,6 +1872,9 @@ impl PressUp {
             // Clear the pending mouse down during the capture phase, so that it happens even if
             // another event handler stops propagation.
             DispatchPhase::Capture => {
+                // The last mouse up may have been stopped before it bubbled here; its press must
+                // not click at this one.
+                self.captured.borrow_mut().take();
                 let mut pending = self.pending.borrow_mut();
                 if pending.is_some() && self.hitbox.is_hovered(window) {
                     *self.captured.borrow_mut() = pending.take();
