@@ -130,6 +130,8 @@ impl Drop for DirectManipulationHandler {
 enum GestureKind {
     None,
     Scroll,
+    /// A scroll that goes on by itself after the fingers lifted.
+    Coast,
     Pinch,
 }
 
@@ -189,7 +191,7 @@ impl DirectManipulationEventHandler {
                         phase: TouchPhase::Ended,
                     }));
             }
-            GestureKind::None => {}
+            GestureKind::Coast | GestureKind::None => {}
         }
         self.gesture_kind.set(GestureKind::None);
     }
@@ -214,6 +216,13 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
     ) -> windows_core::Result<()> {
         if current == previous {
             return Ok(());
+        }
+
+        // The fingers lifted: the scroll they made is over, and what follows is momentum, which
+        // carries no phase of its own, as on macOS.
+        if current == DIRECTMANIPULATION_INERTIA && self.gesture_kind.get() == GestureKind::Scroll {
+            self.end_gesture();
+            self.gesture_kind.set(GestureKind::Coast);
         }
 
         // A new gesture interrupted inertia, so end the old sequence.
@@ -319,7 +328,7 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
         }
 
         match self.gesture_kind.get() {
-            GestureKind::Scroll => {
+            GestureKind::Scroll | GestureKind::Coast => {
                 let dx = x_offset - last_x;
                 let dy = y_offset - last_y;
                 let touch_phase = self.scroll_phase.get();
