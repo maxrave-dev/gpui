@@ -71,6 +71,7 @@ pub fn cases() -> Vec<Case> {
     cases.push(overscan());
     cases.push(tinted_backdrop());
     cases.push(saturated_backdrop());
+    cases.push(bent_backdrop());
     cases.push(backdrop_beside_what_it_reaches());
     cases.push(flat_veil("flat_veil_dark", 11, 1.));
     cases.push(flat_veil("flat_veil_light", 250, 1.));
@@ -522,6 +523,29 @@ fn saturated_backdrop() -> Case {
     })
 }
 
+/// A backdrop over a blue band between two red ones, bent along its edges far enough for the blue
+/// to come up at its very top and bottom, with the red still showing between.
+fn bent_backdrop() -> Case {
+    let mut scene = Scene::default();
+    scene.insert_primitive(quad(frame(), RED));
+    scene.insert_primitive(quad(rect(0., 24., 64., 16.), BLUE));
+    scene.insert_primitive(Backdrop {
+        lens_height: 8.,
+        lens_amount: 16.,
+        ..backdrop(rect(0., 16., 64., 32.), 1., frame())
+    });
+    scene.finish();
+    Case::new("bent_backdrop", scene, |image| {
+        for y in [16, 32, 47] {
+            expect(image, 32, y, "the blue of the middle", |[r, _, b, _]| b > r)?;
+        }
+        for y in [21, 42] {
+            expect(image, 32, y, "the red where it is", |[r, _, b, _]| r > b)?;
+        }
+        Ok(())
+    })
+}
+
 /// A haze of two strips over a black page, the lower one over a white image on a card and the
 /// upper one ending just above them. The card covers a path, so it and the image draw at a later
 /// order than the page. The upper strip lies over nothing but the page and could blur before
@@ -703,6 +727,8 @@ fn backdrop(bounds: Bounds<ScaledPixels>, blur: f32, mask: Bounds<ScaledPixels>)
         tint: Hsla::default(),
         tint_amount: 0.,
         saturation: 1.,
+        lens_height: 0.,
+        lens_amount: 0.,
     }
 }
 

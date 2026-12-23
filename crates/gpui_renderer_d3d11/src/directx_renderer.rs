@@ -3484,6 +3484,8 @@ mod backdrop_mix {
             bounds,
             content_mask: ContentMask { bounds: mask },
             saturation: 1.,
+            lens_height: 0.,
+            lens_amount: 0.,
             ..Backdrop::default()
         }
     }

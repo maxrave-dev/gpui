@@ -1607,6 +1607,8 @@ struct Backdrop {
     tint: Hsla,
     tint_amount: f32,
     saturation: f32,
+    lens_height: f32,
+    lens_amount: f32,
 }
 
 struct BackdropVarying {
@@ -1646,8 +1648,38 @@ fn vs_backdrop(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) i
 fn fs_backdrop(input: BackdropVarying) -> @location(0) vec4<f32> {
     let backdrop = load_backdrop(input.backdrop_id);
     let position = input.position.xy;
-    let sampled = textureSample(t_sprite, s_sprite, position / globals.viewport_size);
+    let sampled = textureSample(t_sprite, s_sprite, lens_source(position, backdrop) / globals.viewport_size);
     return backdrop_shade(backdrop, position, sampled);
+}
+
+// Where in the frame what shows at `position` comes from: the same place, but for a band along the
+// edges as wide as the lens is high, where it comes from further inside, the more so the nearer
+// the edge. The bend follows a quarter circle, like the rounded rim of a pane of glass.
+fn lens_source(position: vec2<f32>, backdrop: Backdrop) -> vec2<f32> {
+    if (backdrop.lens_height <= 0.0) {
+        return position;
+    }
+    let half_size = backdrop.bounds.size / 2.0;
+    let from_center = position - backdrop.bounds.origin - half_size;
+    let radius = pick_corner_radius(from_center, backdrop.corner_radii);
+    let corner = abs(from_center) - half_size + radius;
+    let depth = radius - length(max(corner, vec2<f32>(0.0))) - min(max(corner.x, corner.y), 0.0);
+    if (depth >= backdrop.lens_height) {
+        return position;
+    }
+    let rim = 1.0 - max(depth, 0.0) / backdrop.lens_height;
+    let bend = (1.0 - sqrt(max(1.0 - rim * rim, 0.0))) * backdrop.lens_amount;
+    // A rounder corner than the drawn one turns the bend from side to side without a crease.
+    let round_corner = abs(from_center) - half_size + min(radius * 1.5, min(half_size.x, half_size.y));
+    var outward = max(round_corner, vec2<f32>(0.0));
+    if (round_corner.x < 0.0 && round_corner.y < 0.0) {
+        outward = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), round_corner.x > round_corner.y);
+    }
+    let reach = length(outward);
+    if (reach <= 0.0) {
+        return position;
+    }
+    return position - bend * sign(from_center) * outward / reach;
 }
 
 // The blurred copy `sampled` at `position`, tinted, saturated and scaled by the mix amount for
@@ -1891,7 +1923,7 @@ fn vs_backdrop_soft(@builtin(vertex_index) vertex_id: u32, @builtin(instance_ind
 @fragment
 fn fs_backdrop_soft(input: SoftBackdropVarying) -> @location(0) vec4<f32> {
     let backdrop = load_backdrop(input.backdrop_id);
-    let sampled = sample_bspline(input.position.xy / input.shrink);
+    let sampled = sample_bspline(lens_source(input.position.xy, backdrop) / input.shrink);
     return backdrop_shade(backdrop, input.position.xy, sampled);
 }
 

@@ -4198,6 +4198,10 @@ pub struct Backdrop {
     pub tint_amount: f32,
     /// How saturated the blurred copy comes out before the tint, 1 for as it was.
     pub saturation: f32,
+    /// How far in from the edge the copy is bent, as light is at the edge of thick glass, and how
+    /// far at the edge itself, in scaled pixels. A height of 0 bends nothing.
+    pub lens_height: f32,
+    pub lens_amount: f32,
 }
 
 impl Default for Backdrop {
@@ -4213,6 +4217,8 @@ impl Default for Backdrop {
             tint: Hsla::default(),
             tint_amount: 0.,
             saturation: 1.,
+            lens_height: 0.,
+            lens_amount: 0.,
         }
     }
 }

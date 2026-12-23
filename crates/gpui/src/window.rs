@@ -9,21 +9,21 @@ use crate::taffy::TaffyLayoutEngine;
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
     AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, Backdrop,
-    BackdropTint, Background, BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners,
-    CursorHideMode, CursorStyle, DEPTH_PREPASS, Decorations, DevicePixels, DispatchActionListener,
-    DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity, EntityId, EventEmitter,
-    FileDropEvent, Filter, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, Hsla, ImageId,
-    InputHandler, InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
-    Keystroke, KeystrokeEvent, LayerFilter, LayoutId, LineLayoutIndex, Modifiers,
-    ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent,
-    PaintedPath, Path, PathHash, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
-    PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority, PromptButton,
-    PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams,
-    Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y,
-    ScaledPixels, Scene, ScrollDelta, Shader, ShaderInstance, ShaderQuad, Shadow, SharedString,
-    Size, SpanId, SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite,
-    Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap, Task,
-    TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
+    BackdropLens, BackdropTint, Background, BorderStyle, Bounds, BoxShadow, Capslock, Context,
+    Corners, CursorHideMode, CursorStyle, DEPTH_PREPASS, Decorations, DevicePixels,
+    DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity,
+    EntityId, EventEmitter, FileDropEvent, Filter, FontId, Global, GlobalElementId, GlyphId,
+    GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding, KeyContext,
+    KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayerFilter, LayoutId, LineLayoutIndex,
+    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
+    MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas, PlatformDisplay,
+    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
+    PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams,
+    RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
+    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, ScrollDelta, Shader, ShaderInstance, ShaderQuad,
+    Shadow, SharedString, Size, SpanId, SpriteAnimation, SpriteAnimationId, StrikethroughStyle,
+    Style, SubpixelSprite, Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap,
+    Task, TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
     TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
     WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility, point,
@@ -7267,8 +7267,8 @@ impl Window {
 
     /// Paint one or more quads into the scene for the next frame at the current stacking context.
     /// Blur whatever has already been painted behind the given bounds, saturate it by
-    /// `saturation` and mix it towards `tint`. A saturation of 1 and a tint of no amount leave
-    /// the blur as it is.
+    /// `saturation`, mix it towards `tint` and bend it along the edges by `lens`. A saturation of
+    /// 1, a tint of no amount and a lens of no height leave the blur as it is.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
     pub fn paint_backdrop(
@@ -7279,6 +7279,7 @@ impl Window {
         blur: Pixels,
         saturation: f32,
         tint: BackdropTint,
+        lens: BackdropLens,
     ) {
         self.invalidator.debug_assert_paint();
 
@@ -7287,6 +7288,8 @@ impl Window {
         }
 
         let scale_factor = self.scale_factor();
+        let side = bounds.size.width.min(bounds.size.height);
+        let of_side = |(share, more): (f32, Pixels)| (side * share + more).0.max(0.) * scale_factor;
         // A backdrop shows only in the window, never in the overscan another one reads.
         let visible = self.device_viewport();
         self.next_frame.scene.insert_primitive(Backdrop {
@@ -7302,6 +7305,8 @@ impl Window {
             tint: tint.color,
             tint_amount: tint.amount,
             saturation,
+            lens_height: of_side(lens.height),
+            lens_amount: of_side(lens.amount),
         });
     }
 

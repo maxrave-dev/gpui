@@ -1549,6 +1549,8 @@ struct Backdrop {
     Hsla tint;
     float tint_amount;
     float saturation;
+    float lens_height;
+    float lens_amount;
 };
 
 struct BackdropFragmentInput {
@@ -1587,10 +1589,40 @@ struct BackdropFragmentOutput {
     float4 amount: SV_Target1;
 };
 
+// Where in the frame what shows at `position` comes from: the same place, but for a band along the
+// edges as wide as the lens is high, where it comes from further inside, the more so the nearer
+// the edge. The bend follows a quarter circle, like the rounded rim of a pane of glass.
+float2 lens_source(float2 position, Backdrop backdrop) {
+    if (backdrop.lens_height <= 0.0) {
+        return position;
+    }
+    float2 half_size = backdrop.bounds.size / 2.0;
+    float2 from_center = position - backdrop.bounds.origin - half_size;
+    float radius = pick_corner_radius(from_center, backdrop.corner_radii);
+    float2 corner = abs(from_center) - half_size + radius;
+    float depth = radius - length(max(corner, 0.0)) - min(max(corner.x, corner.y), 0.0);
+    if (depth >= backdrop.lens_height) {
+        return position;
+    }
+    float rim = 1.0 - max(depth, 0.0) / backdrop.lens_height;
+    float bend = (1.0 - sqrt(max(1.0 - rim * rim, 0.0))) * backdrop.lens_amount;
+    // A rounder corner than the drawn one turns the bend from side to side without a crease.
+    float2 round_corner = abs(from_center) - half_size + min(radius * 1.5, min(half_size.x, half_size.y));
+    float2 outward = max(round_corner, 0.0);
+    if (round_corner.x < 0.0 && round_corner.y < 0.0) {
+        outward = round_corner.x > round_corner.y ? float2(1.0, 0.0) : float2(0.0, 1.0);
+    }
+    float reach = length(outward);
+    if (reach <= 0.0) {
+        return position;
+    }
+    return position - bend * sign(from_center) * outward / reach;
+}
+
 BackdropFragmentOutput backdrop_fragment(BackdropFragmentInput input) {
     Backdrop backdrop = backdrops[input.backdrop_id];
     float2 position = input.position.xy;
-    float4 sampled = t_sprite.Sample(s_sprite, position / global_viewport_size);
+    float4 sampled = t_sprite.Sample(s_sprite, lens_source(position, backdrop) / global_viewport_size);
     float distance = quad_sdf(position, backdrop.bounds, backdrop.corner_radii, backdrop.corner_smoothing);
     float coverage = saturate(0.5 - distance);
     float luma = dot(sampled.rgb, float3(0.2126, 0.7152, 0.0722));

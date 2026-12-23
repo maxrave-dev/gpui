@@ -13,7 +13,7 @@ struct BackdropMix {
 fn fs_backdrop_mix(input: BackdropVarying) -> BackdropMix {
     let backdrop = load_backdrop(input.backdrop_id);
     let position = input.position.xy;
-    let sampled = textureSample(t_sprite, s_sprite, position / globals.viewport_size);
+    let sampled = textureSample(t_sprite, s_sprite, lens_source(position, backdrop) / globals.viewport_size);
     let amount = backdrop_amount(backdrop, position);
     return BackdropMix(backdrop_tinted(backdrop, sampled) * amount, vec4<f32>(amount));
 }
@@ -21,7 +21,7 @@ fn fs_backdrop_mix(input: BackdropVarying) -> BackdropMix {
 @fragment
 fn fs_backdrop_soft_mix(input: SoftBackdropVarying) -> BackdropMix {
     let backdrop = load_backdrop(input.backdrop_id);
-    let sampled = sample_bspline(input.position.xy / input.shrink);
+    let sampled = sample_bspline(lens_source(input.position.xy, backdrop) / input.shrink);
     let amount = backdrop_amount(backdrop, input.position.xy);
     return BackdropMix(backdrop_tinted(backdrop, sampled) * amount, vec4<f32>(amount));
 }

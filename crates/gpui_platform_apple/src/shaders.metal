@@ -1484,10 +1484,39 @@ vertex BackdropVertexOutput backdrop_vertex(
 // covers. The frame holds premultiplied colour, so the tint is premultiplied before the mix.
 // Saturation scales the copy's colour away from its grey at the same luma. The scale is linear,
 // so it applies to premultiplied colour as it stands, clamped to what the alpha can hold.
+//
+// The copy is read through `lens_source`, which bends it along the edges.
 struct BackdropFragmentOutput {
   float4 color [[color(0), index(0)]];
   float4 amount [[color(0), index(1)]];
 };
+
+// Where in the frame what shows at `position` comes from: the same place, but for a band along the
+// edges as wide as the lens is high, where it comes from further inside, the more so the nearer
+// the edge. The bend follows a quarter circle, like the rounded rim of a pane of glass.
+float2 lens_source(float2 position, Backdrop backdrop) {
+  if (backdrop.lens_height <= 0.0) {
+    return position;
+  }
+  float2 half_size = float2(backdrop.bounds.size.width, backdrop.bounds.size.height) / 2.0;
+  float2 from_center = position - float2(backdrop.bounds.origin.x, backdrop.bounds.origin.y) - half_size;
+  float radius = pick_corner_radius(from_center, backdrop.corner_radii);
+  float2 corner = fabs(from_center) - half_size + radius;
+  float depth = radius - length(max(corner, 0.0)) - min(max(corner.x, corner.y), 0.0);
+  if (depth >= backdrop.lens_height) {
+    return position;
+  }
+  float rim = 1.0 - max(depth, 0.0) / backdrop.lens_height;
+  float bend = (1.0 - sqrt(max(1.0 - rim * rim, 0.0))) * backdrop.lens_amount;
+  // A rounder corner than the drawn one turns the bend from side to side without a crease.
+  float2 round_corner = fabs(from_center) - half_size + min(radius * 1.5, min(half_size.x, half_size.y));
+  float2 outward = max(round_corner, 0.0);
+  if (round_corner.x < 0.0 && round_corner.y < 0.0) {
+    outward = round_corner.x > round_corner.y ? float2(1.0, 0.0) : float2(0.0, 1.0);
+  }
+  float reach = length(outward);
+  return reach > 0.0 ? position - bend * sign(from_center) * outward / reach : position;
+}
 
 fragment BackdropFragmentOutput backdrop_fragment(
     BackdropFragmentInput input [[stage_in]],
@@ -1500,7 +1529,7 @@ fragment BackdropFragmentOutput backdrop_fragment(
   Backdrop backdrop = backdrops[input.backdrop_id];
   float2 position = input.position.xy;
   float2 extent = float2(float(viewport_size->width), float(viewport_size->height));
-  float4 sampled = source.sample(source_sampler, position / extent);
+  float4 sampled = source.sample(source_sampler, lens_source(position, backdrop) / extent);
   float distance = quad_sdf(position, backdrop.bounds, backdrop.corner_radii, backdrop.corner_smoothing);
   float coverage = saturate(0.5 - distance);
   float luma = dot(sampled.rgb, float3(0.2126, 0.7152, 0.0722));

@@ -6996,6 +6996,8 @@ mod tests {
                 bounds,
                 content_mask: ContentMask { bounds: frame },
                 saturation: 1.,
+                lens_height: 0.,
+                lens_amount: 0.,
                 ..Default::default()
             });
             scene.insert_primitive(solid_quad(
@@ -7040,6 +7042,8 @@ mod tests {
                 bounds: bar,
                 content_mask: ContentMask { bounds: bar },
                 saturation: 1.,
+                lens_height: 0.,
+                lens_amount: 0.,
                 ..Default::default()
             });
             scene.coarse_backdrops = coarse;

@@ -13,6 +13,7 @@ the GPU-accelerated UI framework behind Zed. Everything below works on wgpu, Met
 - **Blur and layers**
   - `Styled::blur` blurs an element and its subtree as a layer
   - `Styled::backdrop_blur`, like CSS `backdrop-filter: blur()`
+  - `Styled::backdrop_lens` bends that blur along the edges, as thick glass does
   - `Styled::fade_edges` and `Styled::fade_sides` fade a layer at its edges
   - Dual Kawase blur, with a Gaussian for small radii
   - Neighbouring layers with the same filter merge into one pass

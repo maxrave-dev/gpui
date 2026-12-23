@@ -637,6 +637,13 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Bends the blurred backdrop along the edges. See [`crate::BackdropLens`]. It takes
+    /// [`Self::backdrop_blur`] to show.
+    fn backdrop_lens(mut self, lens: crate::BackdropLens) -> Self {
+        self.style().backdrop_lens = Some(lens);
+        self
+    }
+
     /// Mixes the blurred backdrop `amount` of the way towards `color`, alpha included. See
     /// [`crate::BackdropTint`]. It takes [`Self::backdrop_blur`] to show.
     fn backdrop_tint(mut self, color: impl Into<Hsla>, amount: f32) -> Self {
