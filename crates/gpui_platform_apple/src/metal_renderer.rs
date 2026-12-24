@@ -31,7 +31,12 @@ use objc2_metal::{
     MTLRenderPipelineState, MTLResourceOptions, MTLScissorRect, MTLStorageMode, MTLStoreAction,
     MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLViewport,
 };
-#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+#[cfg(any(
+    test,
+    target_os = "macos",
+    feature = "bench-support",
+    feature = "test-support"
+))]
 use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
@@ -238,6 +243,9 @@ pub struct MetalRenderer {
     region: Option<usize>,
     /// The size of the layer's drawables, while `release_frames` keeps them away.
     released_size: Option<CGSize>,
+    /// What moves in the window while Metal rests.
+    #[cfg(target_os = "macos")]
+    patches: crate::patches::Patches,
     /// Frames `draw` has committed that the GPU has not finished yet, and what wakes the window
     /// once they are done.
     frame_pacing: Arc<FramePacing>,
@@ -623,6 +631,8 @@ impl MetalRenderer {
             region_targets: Default::default(),
             region: None,
             released_size: None,
+            #[cfg(target_os = "macos")]
+            patches: Default::default(),
             frame_pacing: Arc::default(),
             committed_at: Instant::now(),
             frame_time: Instant::now(),
@@ -674,6 +684,12 @@ impl MetalRenderer {
     /// the window, and every offscreen target. The layer goes on showing its last frame, and the
     /// next one drawn brings everything back.
     pub fn release_frames(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.patches.forget();
+        self.give_frames_back();
+    }
+
+    fn give_frames_back(&mut self) {
         if let Some(layer) = &self.layer
             && self.released_size.is_none()
         {
@@ -845,6 +861,10 @@ impl MetalRenderer {
     /// checks this itself, so a caller only needs it for a window that has stopped drawing.
     pub fn release_idle_targets(&mut self) {
         self.release_targets_idle_at(Instant::now());
+        #[cfg(target_os = "macos")]
+        if self.patches.is_idle() {
+            self.give_frames_back();
+        }
     }
 
     /// Drops every offscreen target that no frame has drawn through within `IDLE_RELEASE` of
@@ -862,6 +882,8 @@ impl MetalRenderer {
     }
 
     pub fn update_transparency(&mut self, transparent: bool) {
+        #[cfg(target_os = "macos")]
+        self.patches.forget();
         self.opaque = !transparent;
         if let Some(layer) = &self.layer {
             layer.setOpaque(self.opaque && !self.shows_native_views);
@@ -882,6 +904,11 @@ impl MetalRenderer {
                 return;
             }
         };
+        #[cfg(target_os = "macos")]
+        if self.draws_patches(scene, &layer) {
+            self.drawable_wait = None;
+            return;
+        }
         // Native views sit beneath the layer, so it can only be opaque, and
         // eligible for direct-to-display presentation, while none are showing.
         let shows_native_views = !scene.native_views.is_empty();
@@ -947,6 +974,8 @@ impl MetalRenderer {
         }
         self.committed_at = Instant::now();
 
+        #[cfg(target_os = "macos")]
+        self.leave_patches(scene, &drawable, viewport_size);
         if self.presents_with_transaction {
             command_buffer.commit();
             command_buffer.waitUntilScheduled();
@@ -955,6 +984,75 @@ impl MetalRenderer {
             command_buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
             command_buffer.commit();
         }
+    }
+
+    /// The patches stay up, showing what this frame has in their place, until the screen has it: it
+    /// gets there some time after them, and what shows without them until then is the frame before.
+    #[cfg(target_os = "macos")]
+    fn leave_patches(
+        &mut self,
+        scene: &Scene,
+        drawable: &ProtocolObject<dyn CAMetalDrawable>,
+        size: Size<DevicePixels>,
+    ) {
+        let parts = self.patches.drawn(size);
+        if parts.is_empty() {
+            return;
+        }
+        let pictures =
+            crate::patches::Camera::picture(&mut Photographer(self, size), scene, &parts);
+        if let Some(there) = self.patches.leave(pictures) {
+            let block = RcBlock::new(move |_: ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {
+                there.store(true, Ordering::Release);
+            });
+            // SAFETY: Metal copies the block and calls it once, when the drawable is on the screen.
+            // It only stores to an atomic it holds a reference to.
+            unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&block)) };
+        }
+    }
+
+    /// The next frame goes to the screen even if it is the one that is there.
+    #[cfg(target_os = "macos")]
+    pub fn insist_on_frame(&mut self) {
+        self.patches.insisted = true;
+    }
+
+    /// The colors of the screen the window is on, which are those the layer's numbers stand for
+    /// unless it has a color space of its own.
+    #[cfg(target_os = "macos")]
+    pub fn set_screen_colors(&mut self, colors: Option<Retained<CGColorSpace>>) {
+        let own = self.layer.as_ref().and_then(|layer| layer.colorspace());
+        self.patches.set_colors(own.or(colors));
+    }
+
+    /// Shows the scene without a frame of Metal's, if so little moves in it that patches over the
+    /// last one do.
+    #[cfg(target_os = "macos")]
+    fn draws_patches(&mut self, scene: &Scene, layer: &CAMetalLayer) -> bool {
+        if self.presents_with_transaction {
+            self.patches.forget();
+            return false;
+        }
+        let extent = self.released_size.unwrap_or_else(|| layer.drawableSize());
+        let extent = size(
+            DevicePixels(extent.width as i32),
+            DevicePixels(extent.height as i32),
+        );
+        let atlas = self.sprite_atlas.clone();
+        let mut patches = mem::take(&mut self.patches);
+        patches.opaque = self.opaque;
+        let shown = patches.draw(
+            scene,
+            extent,
+            layer,
+            &atlas,
+            &mut Photographer(self, extent),
+        );
+        self.patches = patches;
+        if shown && self.patches.is_idle() {
+            self.give_frames_back();
+        }
+        shown
     }
 
     /// Whether the GPU is still running more than [`FRAMES_AHEAD`] frames `draw` committed.
@@ -1081,6 +1179,21 @@ impl MetalRenderer {
     /// back, without presenting anything.
     #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
     fn render_offscreen(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<RgbaImage> {
+        read_texture_to_image(&*self.offscreen(scene, size)?)
+    }
+
+    /// Renders a scene into a new texture of `size` that the CPU can read, and waits for it.
+    #[cfg(any(
+        test,
+        target_os = "macos",
+        feature = "bench-support",
+        feature = "test-support"
+    ))]
+    fn offscreen(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+    ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
         if size.width.0 <= 0 || size.height.0 <= 0 {
             anyhow::bail!("Invalid size for render_offscreen: {:?}", size);
         }
@@ -1121,8 +1234,7 @@ impl MetalRenderer {
 
         command_buffer.commit();
         command_buffer.waitUntilCompleted();
-
-        read_texture_to_image(&target_texture)
+        Ok(target_texture)
     }
 
     /// Renders a scene to a reused offscreen texture without reading pixels
@@ -2855,6 +2967,67 @@ fn read_texture_to_image(texture: &ProtocolObject<dyn MTLTexture>) -> Result<Rgb
     }
 
     RgbaImage::from_raw(width, height, pixels).context("creating RGBA image from pixel data")
+}
+
+/// Takes pictures of parts of a frame, so large, that nobody sees.
+#[cfg(target_os = "macos")]
+pub(crate) struct Photographer<'a>(
+    pub(crate) &'a mut MetalRenderer,
+    pub(crate) Size<DevicePixels>,
+);
+
+#[cfg(target_os = "macos")]
+impl crate::patches::Camera for Photographer<'_> {
+    fn picture(
+        &mut self,
+        scene: &Scene,
+        parts: &[crate::still::Rect],
+    ) -> Option<Vec<crate::paint::Canvas>> {
+        let Self(renderer, extent) = self;
+        match renderer.offscreen(scene, *extent) {
+            Ok(texture) => Some(
+                parts
+                    .iter()
+                    .map(|part| read_part(&texture, *part))
+                    .collect(),
+            ),
+            Err(error) => {
+                log::error!("failed to draw what lies under the patches: {error:#}");
+                None
+            }
+        }
+    }
+}
+
+/// `part` has to lie within the texture, which has to be one the CPU can read.
+#[cfg(target_os = "macos")]
+fn read_part(
+    texture: &ProtocolObject<dyn MTLTexture>,
+    part: crate::still::Rect,
+) -> crate::paint::Canvas {
+    let mut canvas = crate::paint::Canvas::new(part, [0; 4]);
+    let region = MTLRegion {
+        origin: MTLOrigin {
+            x: part.x0 as usize,
+            y: part.y0 as usize,
+            z: 0,
+        },
+        size: MTLSize {
+            width: part.width() as usize,
+            height: part.height() as usize,
+            depth: 1,
+        },
+    };
+    // SAFETY: the canvas has a row of four bytes a pixel for each of the region's.
+    unsafe {
+        texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+            ptr::NonNull::from(canvas.pixels.as_mut_slice()).cast(),
+            part.width() as usize * 4,
+            region,
+            0,
+        );
+    }
+    canvas
 }
 
 /// An offscreen target created the first time a frame needs it and released once it has gone

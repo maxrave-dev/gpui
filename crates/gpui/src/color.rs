@@ -917,6 +917,13 @@ impl Background {
         }
     }
 
+    /// The angle and the two stops of a linear gradient that is interpolated in sRGB, None for
+    /// any other background.
+    pub fn as_srgb_gradient(&self) -> Option<(f32, [LinearColorStop; 2])> {
+        (self.tag == BackgroundTag::LinearGradient && self.color_space == ColorSpace::Srgb)
+            .then_some((self.gradient_angle_or_pattern_height, self.colors))
+    }
+
     /// Use specified color space for color interpolation.
     ///
     /// <https://developer.mozilla.org/en-US/docs/Web/CSS/color-interpolation-method>

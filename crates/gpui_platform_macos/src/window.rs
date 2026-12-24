@@ -2261,6 +2261,10 @@ impl PlatformWindow for MacWindow {
         self.0.as_ref().lock().toggle_tab_bar_callback = Some(callback);
     }
 
+    fn insist_on_frame(&self) {
+        self.0.lock().renderer.insist_on_frame();
+    }
+
     fn draw(&self, scene: &gpui::Scene) {
         if let Some(view_link) = &self.2 {
             view_link.did_present();
@@ -2269,6 +2273,9 @@ impl PlatformWindow for MacWindow {
         let native_view_layout = native_views::plan_layout(&this, scene);
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
+        let colors = this.native_window().colorSpace();
+        this.renderer
+            .set_screen_colors(colors.and_then(|colors| colors.CGColorSpace()));
         this.renderer.draw(scene);
         drop(this);
         native_views::apply_layout(&self.0, native_view_layout);

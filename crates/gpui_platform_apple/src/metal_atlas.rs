@@ -4,6 +4,7 @@ use gpui::{
     AtlasBackend, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind,
     AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size, TileId,
 };
+use gpui_util::collections::FxHashMap;
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{
     MTLDevice, MTLOrigin, MTLPixelFormat, MTLRegion, MTLResource, MTLSize, MTLStorageMode,
@@ -64,6 +65,7 @@ impl MetalAtlas {
             polychrome_textures: AtlasTextureList::default(),
             next_texture_generation: 0,
             next_frame_id: 0,
+            uploads: 0,
             in_flight_frames: Vec::new(),
             pending_deallocations: Vec::new(),
         });
@@ -104,6 +106,59 @@ impl MetalAtlas {
     }
 }
 
+#[cfg(target_os = "macos")]
+impl MetalAtlas {
+    /// Hands `look` what tells the picture in a tile from any other that was or will be there.
+    pub(crate) fn with_stamps<T>(&self, look: impl FnOnce(&dyn Fn(&AtlasTile) -> u64) -> T) -> T {
+        let state = self.state.lock();
+        look(&|tile| {
+            let texture = state.backend.texture(tile.texture_id);
+            let stamp = texture.and_then(|texture| texture.stamps.get(&tile.tile_id.0));
+            stamp.copied().unwrap_or(0)
+        })
+    }
+
+    /// The bytes of a tile, row after row, and how many a pixel has. None if its texture is gone.
+    pub(crate) fn read(&self, tile: &AtlasTile) -> Option<(Vec<u8>, usize)> {
+        let texture = self.metal_texture(tile.texture_id)?;
+        let each = match tile.texture_id.kind {
+            AtlasTextureKind::Monochrome => 1,
+            AtlasTextureKind::Polychrome => 4,
+            AtlasTextureKind::Subpixel => return None,
+        };
+        let [x, y, width, height] = [
+            tile.bounds.origin.x,
+            tile.bounds.origin.y,
+            tile.bounds.size.width,
+            tile.bounds.size.height,
+        ]
+        .map(|side| usize::try_from(side.0).unwrap_or(0));
+        if width == 0 || height == 0 || x + width > texture.width() || y + height > texture.height()
+        {
+            return None;
+        }
+        let mut bytes = vec![0; width * height * each];
+        let region = MTLRegion {
+            origin: MTLOrigin { x, y, z: 0 },
+            size: MTLSize {
+                width,
+                height,
+                depth: 1,
+            },
+        };
+        // SAFETY: `bytes` holds every row of the region, which lies within this texture the CPU can read.
+        unsafe {
+            texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                NonNull::from(bytes.as_mut_slice()).cast(),
+                width * each,
+                region,
+                0,
+            );
+        }
+        Some((bytes, each))
+    }
+}
+
 struct PendingTileDeallocation {
     required_frame: u64,
     texture_id: AtlasTextureId,
@@ -118,6 +173,7 @@ struct MetalAtlasTextures {
     polychrome_textures: AtlasTextureList<MetalAtlasTexture>,
     next_texture_generation: u64,
     next_frame_id: u64,
+    uploads: u64,
     in_flight_frames: Vec<u64>,
     pending_deallocations: Vec<PendingTileDeallocation>,
 }
@@ -162,6 +218,11 @@ impl AtlasBackend for MetalAtlasTextures {
             .texture(tile.texture_id)
             .context("looking up allocated atlas texture")?;
         texture.upload(tile.bounds.origin, &upload)?;
+        self.uploads += 1;
+        let stamp = self.uploads;
+        if let Some(texture) = self.texture_mut(tile.texture_id) {
+            texture.stamps.insert(tile.tile_id.0, stamp);
+        }
         Ok(tile)
     }
 
@@ -376,6 +437,7 @@ impl MetalAtlasTextures {
             metal_texture,
             live_atlas_keys: 0,
             allocated_tiles: 0,
+            stamps: FxHashMap::default(),
         };
 
         Ok(texture_list.textures[index].insert(atlas_texture))
@@ -389,6 +451,15 @@ impl MetalAtlasTextures {
         };
         textures.textures.get(id.index as usize)?.as_ref()
     }
+
+    fn texture_mut(&mut self, id: AtlasTextureId) -> Option<&mut MetalAtlasTexture> {
+        let textures = match id.kind {
+            AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
+            AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
+            AtlasTextureKind::Subpixel => return None,
+        };
+        textures.textures.get_mut(id.index as usize)?.as_mut()
+    }
 }
 
 struct MetalAtlasTexture {
@@ -401,6 +472,8 @@ struct MetalAtlasTexture {
     metal_texture: Retained<ProtocolObject<dyn MTLTexture>>,
     live_atlas_keys: u32,
     allocated_tiles: u32,
+    /// Which upload each tile holds. A tile that is given back is handed out again under the same id.
+    stamps: FxHashMap<u32, u64>,
 }
 
 impl MetalAtlasTexture {
@@ -425,6 +498,7 @@ impl MetalAtlasTexture {
 
     fn deallocate_tile(&mut self, tile_id: TileId) {
         self.allocator.deallocate(tile_id.into());
+        self.stamps.remove(&tile_id.0);
         self.allocated_tiles -= 1;
     }
 

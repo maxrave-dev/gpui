@@ -1,12 +1,17 @@
 use crate::{DevicePixels, Pixels, Result, SharedString, Size, size};
 use smallvec::SmallVec;
 
-use image::{Delay, Frame};
+use image::{Delay, Frame, RgbaImage};
+use parking_lot::Mutex;
 use std::{
     borrow::Cow,
     fmt,
     hash::Hash,
-    sync::atomic::{AtomicUsize, Ordering::SeqCst},
+    ops::Deref,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
 };
 
 /// A source of assets for this app to use.
@@ -46,6 +51,33 @@ pub struct RenderImage {
     /// The scale factor of this image on render.
     pub(crate) scale_factor: f32,
     data: SmallVec<[Frame; 1]>,
+    remade: Option<Remade>,
+}
+
+/// The one frame of an image that keeps its pixels only until a window has them in its atlas.
+struct Remade {
+    size: (u32, u32),
+    pixels: Mutex<Option<Arc<RgbaImage>>>,
+    again: Box<dyn Fn() -> Option<RgbaImage> + Send + Sync>,
+}
+
+/// The pixels of a frame of a [`RenderImage`], in BGRA.
+pub enum ImagePixels<'a> {
+    /// Those the image holds.
+    Held(&'a [u8]),
+    /// Those of an image that may let go of them meanwhile.
+    Shared(Arc<RgbaImage>),
+}
+
+impl Deref for ImagePixels<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Held(bytes) => bytes,
+            Self::Shared(pixels) => pixels.as_raw(),
+        }
+    }
 }
 
 impl PartialEq for RenderImage {
@@ -65,10 +97,61 @@ impl RenderImage {
             id: ImageId(NEXT_ID.fetch_add(1, SeqCst)),
             scale_factor: 1.0,
             data: data.into(),
+            remade: None,
         }
     }
 
-    /// Convert this image into a byte slice.
+    /// An image of one frame whose `pixels`, in BGRA, go once a window has copied them into its
+    /// atlas. `again` makes the same ones for whoever asks after that, on the thread that asks.
+    pub fn remade(
+        pixels: RgbaImage,
+        again: impl Fn() -> Option<RgbaImage> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            remade: Some(Remade {
+                size: pixels.dimensions(),
+                pixels: Mutex::new(Some(Arc::new(pixels))),
+                again: Box::new(again),
+            }),
+            ..Self::new(SmallVec::new())
+        }
+    }
+
+    /// The pixels of a frame, made again if they went. None if there is no such frame, or if they
+    /// cannot be made any more.
+    pub fn pixels(&self, frame_index: usize) -> Option<ImagePixels<'_>> {
+        let Some(remade) = &self.remade else {
+            return self.as_bytes(frame_index).map(ImagePixels::Held);
+        };
+        if frame_index != 0 {
+            return None;
+        }
+        if let Some(pixels) = &*remade.pixels.lock() {
+            return Some(ImagePixels::Shared(pixels.clone()));
+        }
+        (remade.again)()
+            .filter(|pixels| pixels.dimensions() == remade.size)
+            .map(|pixels| ImagePixels::Shared(Arc::new(pixels)))
+    }
+
+    /// The pixels of a frame for an atlas that keeps a copy, after which the image lets go of those that can be made
+    /// again.
+    pub(crate) fn upload(&self, frame_index: usize) -> Option<Cow<'_, [u8]>> {
+        let Some(remade) = &self.remade else {
+            return self.as_bytes(frame_index).map(Cow::Borrowed);
+        };
+        if frame_index != 0 {
+            return None;
+        }
+        let held = remade.pixels.lock().take();
+        let pixels = match held {
+            Some(pixels) => Arc::try_unwrap(pixels).unwrap_or_else(|pixels| (*pixels).clone()),
+            None => (remade.again)().filter(|pixels| pixels.dimensions() == remade.size)?,
+        };
+        Some(Cow::Owned(pixels.into_raw()))
+    }
+
+    /// The bytes of a frame, None for an image that is [`remade`](Self::remade).
     pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> {
         self.data
             .get(frame_index)
@@ -77,6 +160,12 @@ impl RenderImage {
 
     /// Get the size of this image, in pixels.
     pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
+        if let Some(remade) = &self.remade
+            && frame_index == 0
+        {
+            let (width, height) = remade.size;
+            return size(width.into(), height.into());
+        }
         self.data
             .get(frame_index)
             .map(|frame| {
@@ -102,7 +191,7 @@ impl RenderImage {
 
     /// Get the number of frames for this image.
     pub fn frame_count(&self) -> usize {
-        self.data.len()
+        self.data.len() + usize::from(self.remade.is_some())
     }
 }
 
@@ -129,5 +218,28 @@ mod tests {
         assert_eq!(image.render_size(0), Size::default());
         assert_eq!(image.delay(0), Delay::from_numer_denom_ms(100, 1));
         let _ = format!("{image:?}");
+    }
+
+    #[test]
+    fn a_remade_image_drops_its_pixels_once_they_are_uploaded() {
+        let pixels = |side: u32| RgbaImage::from_pixel(side, 2, image::Rgba([1, 2, 3, 4]));
+        let made = Arc::new(AtomicUsize::new(0));
+        let count = made.clone();
+        let image = RenderImage::remade(pixels(3), move || {
+            // The file it is made from has another picture in it the third time.
+            Some(pixels(if count.fetch_add(1, SeqCst) < 2 { 3 } else { 4 }))
+        });
+        assert_eq!(image.size(0), size(DevicePixels(3), DevicePixels(2)));
+        assert_eq!(image.frame_count(), 1);
+        assert_eq!(image.pixels(0).unwrap().len(), 3 * 2 * 4);
+        assert_eq!(made.load(SeqCst), 0);
+        assert_eq!(image.upload(0).unwrap().len(), 3 * 2 * 4);
+        assert_eq!(made.load(SeqCst), 0);
+        for times in 1..=2 {
+            assert_eq!(image.pixels(0).unwrap()[..4], [1, 2, 3, 4]);
+            assert_eq!(made.load(SeqCst), times);
+        }
+        assert!(image.pixels(0).is_none());
+        assert!(image.pixels(1).is_none());
     }
 }

@@ -1429,6 +1429,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn draw(&self, scene: &Scene);
+    /// The next [`draw`](Self::draw) is to bring a frame to the screen even if nothing in it
+    /// changed, which a platform may leave out otherwise.
+    fn insist_on_frame(&self) {}
     /// Takes a presentation's start and end timestamps. Synchronous backends use the draw
     /// start, while backends that hold a frame return its timestamps only after presenting it.
     fn take_present_timing(&self, draw_start: Option<Instant>) -> Option<(Instant, Instant)> {

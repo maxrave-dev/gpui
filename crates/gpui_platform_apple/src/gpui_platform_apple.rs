@@ -10,7 +10,13 @@ pub mod display_link;
 pub mod keychain;
 mod metal_atlas;
 pub mod metal_renderer;
+#[cfg(target_os = "macos")]
+mod paint;
+#[cfg(target_os = "macos")]
+mod patches;
 pub mod process_info;
+#[cfg(target_os = "macos")]
+mod still;
 
 #[cfg(feature = "font-kit")]
 mod open_type;
