@@ -1871,6 +1871,8 @@ pub struct Window {
     /// How many scaled layers are open. Nothing inside one is drawn past the edges, since the
     /// scale could carry it back into the window.
     pub(crate) overscan_suppressed: usize,
+    /// See [`Self::overscan_backdrops`].
+    overscans_backdrops: bool,
     layout_engine: Option<TaffyLayoutEngine>,
     pub(crate) root: Option<AnyView>,
     pub(crate) element_id_stack: ElementIdStack,
@@ -3171,6 +3173,7 @@ impl Window {
             coarse_backdrops_until: None,
             overscan_hold_frames: 0,
             overscan_suppressed: 0,
+            overscans_backdrops: false,
             last_glyph: None,
             layout_engine: Some(TaffyLayoutEngine::new()),
             root: None,
@@ -6631,9 +6634,19 @@ impl Window {
         }
     }
 
+    /// Lets backdrops near the right and bottom edges blur what lies past them too. Every frame
+    /// with such a backdrop is then drawn into a copy larger than the window first, which takes
+    /// as much memory as the window does, so a window only does it when it is asked to.
+    pub fn overscan_backdrops(&mut self) {
+        self.overscans_backdrops = true;
+    }
+
     /// How far past the right and bottom edges a scene's backdrops read, in device pixels,
     /// rounded up to [`OVERSCAN_STEP`] and capped at [`OVERSCAN_MOST`].
     fn required_backdrop_overscan(&self, scene: &Scene) -> Size<DevicePixels> {
+        if !self.overscans_backdrops {
+            return Size::default();
+        }
         let scale = self.scale_factor();
         let width = (self.viewport_size.width.0 * scale).round();
         let height = (self.viewport_size.height.0 * scale).round();
@@ -7941,7 +7954,8 @@ impl Window {
             })?
             .expect("Callback above only returns Some");
 
-        let frame_bytes = if frame_size.width.0 > 512 || frame_size.height.0 > 512 {
+        let longest = frame_size.width.0.max(frame_size.height.0);
+        let frame_bytes = if longest > crate::platform::PACKED_IMAGE_SIDE {
             self.sprite_atlas
                 .texture_bytes(tile.texture_id)
                 .max(tile_bytes)
@@ -13934,8 +13948,11 @@ mod tests {
         let window = cx.add_window(|_, _| EdgeBlurView);
         // The first frame finds the backdrop and the next one draws with the overscan.
         for _ in 0..2 {
-            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
-                .unwrap();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.overscan_backdrops();
+                window.draw(cx).clear(cx)
+            })
+            .unwrap();
         }
         cx.update_window(window.into(), |_, window, _| {
             assert!(window.backdrop_overscan.height.0 > 0);
@@ -13990,8 +14007,11 @@ mod tests {
         let window = cx.add_window(|_, _| EdgePaneView);
         // The first frame finds the backdrop and the next one draws with the overscan.
         for _ in 0..2 {
-            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
-                .unwrap();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.overscan_backdrops();
+                window.draw(cx).clear(cx)
+            })
+            .unwrap();
         }
         cx.update_window(window.into(), |_, window, _| {
             assert!(window.backdrop_overscan.width.0 > 0);

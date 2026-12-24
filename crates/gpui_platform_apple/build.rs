@@ -67,6 +67,7 @@ mod apple_build {
             "Backdrop".into(),
             "BlurParams".into(),
             "MaskParams".into(),
+            "BackdropParams".into(),
             "FilterInputIndex".into(),
         ]);
         config.no_includes = true;

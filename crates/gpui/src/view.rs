@@ -2268,6 +2268,7 @@ mod tests {
         };
         let refreshed = |cx: &mut TestAppContext| {
             cx.update_window(window.into(), |_, window, cx| {
+                window.overscan_backdrops();
                 window.refresh();
                 window.draw(cx).clear(cx);
             })

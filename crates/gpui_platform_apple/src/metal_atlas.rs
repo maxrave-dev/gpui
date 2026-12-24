@@ -23,10 +23,17 @@ const MAX_ATLAS_SIZE: Size<DevicePixels> = Size {
 };
 
 const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
+/// Pictures come and go one by one, and a shared texture is only freed with the last of the few of
+/// this size it holds.
+const DEDICATED_IMAGE_THRESHOLD: i32 = 256;
 const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
 
-fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
-    size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
+fn is_dedicated_size(size: Size<DevicePixels>, is_image: bool) -> bool {
+    let most = match is_image {
+        true => DEDICATED_IMAGE_THRESHOLD,
+        false => DEDICATED_TEXTURE_THRESHOLD,
+    };
+    size.width.0 > most || size.height.0 > most
 }
 
 pub(crate) struct MetalAtlasFrameGuard {
@@ -267,7 +274,7 @@ impl MetalAtlasTextures {
                 && size.height <= MAX_ATLAS_SIZE.height,
             "atlas tile dimensions {size:?} exceed maximum texture size {MAX_ATLAS_SIZE:?}"
         );
-        let dedicated = is_dedicated_size(size);
+        let dedicated = is_dedicated_size(size, is_image);
         if !dedicated {
             let textures = match texture_kind {
                 AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
@@ -603,8 +610,8 @@ mod tests {
             height: DevicePixels(64),
         };
         let medium = Size {
-            width: DevicePixels(500),
-            height: DevicePixels(500),
+            width: DevicePixels(250),
+            height: DevicePixels(250),
         };
 
         let keeper_key = make_image_key(1, 0);
@@ -779,14 +786,13 @@ mod tests {
         };
 
         let small = size(DevicePixels(64), DevicePixels(64));
-        let medium = size(DevicePixels(500), DevicePixels(500));
+        let medium = size(DevicePixels(250), DevicePixels(250));
 
         let keeper_tile = insert_tile(&atlas, make_image_key(1, 0), small);
         let key_a = make_image_key(2, 0);
         let tile_a = insert_tile(&atlas, key_a.clone(), medium);
-        let tile_b = insert_tile(&atlas, make_image_key(3, 0), medium);
         assert_eq!(keeper_tile.texture_id, tile_a.texture_id);
-        assert_eq!(keeper_tile.texture_id, tile_b.texture_id);
+        fill_page(&atlas, medium, keeper_tile.texture_id);
 
         let frame_guard = atlas.begin_frame();
         atlas.remove(&key_a);
@@ -809,14 +815,13 @@ mod tests {
         };
 
         let small = size(DevicePixels(64), DevicePixels(64));
-        let medium = size(DevicePixels(500), DevicePixels(500));
+        let medium = size(DevicePixels(250), DevicePixels(250));
 
         let keeper_tile = insert_tile(&atlas, make_image_key(1, 0), small);
         let key_a = make_image_key(2, 0);
         let tile_a = insert_tile(&atlas, key_a.clone(), medium);
-        let tile_b = insert_tile(&atlas, make_image_key(3, 0), medium);
         assert_eq!(keeper_tile.texture_id, tile_a.texture_id);
-        assert_eq!(keeper_tile.texture_id, tile_b.texture_id);
+        fill_page(&atlas, medium, keeper_tile.texture_id);
 
         let frame_one = atlas.begin_frame();
         atlas.remove(&key_a);
@@ -939,6 +944,17 @@ mod tests {
             image_id: gpui::ImageId(image_id),
             frame_index,
         })
+    }
+
+    /// Inserts tiles of `size` until none fits into `page` any more.
+    fn fill_page(atlas: &MetalAtlas, size: Size<DevicePixels>, page: AtlasTextureId) {
+        for image_id in 100.. {
+            let key = make_image_key(image_id, 0);
+            if insert_tile(atlas, key.clone(), size).texture_id != page {
+                atlas.remove(&key);
+                return;
+            }
+        }
     }
 
     fn insert_tile(atlas: &MetalAtlas, key: AtlasKey, size: Size<DevicePixels>) -> AtlasTile {

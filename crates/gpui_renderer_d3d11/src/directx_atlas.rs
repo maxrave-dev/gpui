@@ -27,10 +27,17 @@ const MAX_ATLAS_SIZE: Size<DevicePixels> = Size {
 };
 
 const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
+/// Pictures come and go one by one, and a shared texture is only freed with the last of the few of
+/// this size it holds.
+const DEDICATED_IMAGE_THRESHOLD: i32 = 256;
 const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
 
-fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
-    size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
+fn is_dedicated_size(size: Size<DevicePixels>, is_image: bool) -> bool {
+    let most = match is_image {
+        true => DEDICATED_IMAGE_THRESHOLD,
+        false => DEDICATED_TEXTURE_THRESHOLD,
+    };
+    size.width.0 > most || size.height.0 > most
 }
 
 pub(crate) struct DirectXAtlas {
@@ -192,7 +199,7 @@ impl DirectXAtlasTextures {
         {
             return None;
         }
-        let dedicated = is_dedicated_size(size);
+        let dedicated = is_dedicated_size(size, is_image);
         if !dedicated {
             let textures = match texture_kind {
                 AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
@@ -463,8 +470,8 @@ mod tests {
             height: DevicePixels(64),
         };
         let medium = Size {
-            width: DevicePixels(500),
-            height: DevicePixels(500),
+            width: DevicePixels(250),
+            height: DevicePixels(250),
         };
 
         let keeper_key = make_image_key(1);

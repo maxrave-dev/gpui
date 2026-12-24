@@ -2141,7 +2141,7 @@ const IMAGE_TILE_PADDING: i32 = 1;
 /// The longest side every backend still packs into a texture it shares with other tiles. A
 /// longer image gets a texture of its own, where the sampler clamps at the image's edge, so it
 /// needs no border and keeps fitting up to the largest texture the device allows.
-const PACKED_IMAGE_SIDE: i32 = 512;
+pub(crate) const PACKED_IMAGE_SIDE: i32 = 256;
 
 /// Whether an image of `size` would be packed beside others and so needs a border.
 fn packs_with_border(size: Size<DevicePixels>) -> bool {

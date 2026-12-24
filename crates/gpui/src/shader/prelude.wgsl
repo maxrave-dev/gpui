@@ -8,7 +8,8 @@
 struct GpuiShaderGlobals {
     viewport_size: vec2<f32>,
     premultiplied_alpha: u32,
-    pad: u32,
+    /// The pixel of the frame the first one of the render target holds, its x in the low half.
+    target_origin: u32,
 }
 
 // Mirrors `ShaderQuad` in gpui's scene. Positions and radii are in device pixels.
@@ -279,9 +280,14 @@ fn gpui_shader_vertex(
 
 @fragment
 fn gpui_shader_fragment(fragment: GpuiShaderVarying) -> @location(0) vec4<f32> {
+    let target_origin = vec2<f32>(
+        f32(gpui_globals.target_origin & 0xffffu),
+        f32(gpui_globals.target_origin >> 16u),
+    );
+    let frag_coord = fragment.position.xy + target_origin;
     let instance = gpui_load_shader_instance(fragment.instance);
     let scale = max(instance.scale_factor, 1e-4);
-    let device_position = fragment.position.xy - instance.bounds_origin;
+    let device_position = frag_coord - instance.bounds_origin;
     let half_size = instance.bounds_size * 0.5;
     let device_distance = sd_rounded_rect(device_position - half_size, half_size, instance.corner_radii);
 
@@ -291,7 +297,7 @@ fn gpui_shader_fragment(fragment: GpuiShaderVarying) -> @location(0) vec4<f32> {
     input.uv = device_position / max(instance.bounds_size, vec2<f32>(1e-4));
     input.device_position = device_position;
     input.device_size = instance.bounds_size;
-    input.frag_coord = fragment.position.xy;
+    input.frag_coord = frag_coord;
     input.scale_factor = scale;
     input.time = instance.time;
     input.distance = device_distance / scale;

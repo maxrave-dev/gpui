@@ -72,6 +72,7 @@ pub fn cases() -> Vec<Case> {
     cases.push(tinted_backdrop());
     cases.push(saturated_backdrop());
     cases.push(bent_backdrop());
+    cases.push(backdrop_past_the_frame());
     cases.push(backdrop_beside_what_it_reaches());
     cases.push(flat_veil("flat_veil_dark", 11, 1.));
     cases.push(flat_veil("flat_veil_light", 250, 1.));
@@ -544,6 +545,31 @@ fn bent_backdrop() -> Case {
         }
         Ok(())
     })
+}
+
+/// A pane that comes up from below a white frame, bent far enough for the rows that show to read
+/// from past the frame's last one, where there is no picture. The frame ends early in a texel of
+/// the smallest blur level, so a texture made for a part of it goes on well past its edge, further
+/// than the blur carries the frame.
+fn backdrop_past_the_frame() -> Case {
+    let side = 456.;
+    let whole = rect(0., 0., side, side);
+    let mut scene = Scene::default();
+    scene.insert_primitive(quad(whole, WHITE));
+    scene.insert_primitive(Backdrop {
+        lens_height: 24.,
+        lens_amount: 48.,
+        ..backdrop(rect(100., side - 12., 200., 300.), 1., whole)
+    });
+    scene.finish();
+    let mut case = Case::new("backdrop_past_the_frame", scene, |image| {
+        for y in [444, 447, 455] {
+            expect(image, 200, y, "the white of the frame", |[r, ..]| r > 250)?;
+        }
+        Ok(())
+    });
+    case.size = size(DevicePixels(456), DevicePixels(456));
+    case
 }
 
 /// A haze of two strips over a black page, the lower one over a white image on a card and the

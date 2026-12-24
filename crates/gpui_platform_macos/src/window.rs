@@ -3391,6 +3391,7 @@ extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mu
         lock.start_display_link();
     } else {
         lock.stop_display_link();
+        lock.renderer.release_frames();
     }
     drop(lock);
     // The only visibility source: AppKit posts this for covering, minimizing,

@@ -141,19 +141,21 @@ vertex QuadFragmentInput quad_vertex(
 
 fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
                               constant Quad *quads
-                              [[buffer(QuadInputIndex_Quads)]]) {
+                              [[buffer(QuadInputIndex_Quads)]],
+                              constant float2 *target_origin [[buffer(GlobalInputIndex_TargetOrigin)]]) {
+  float2 position = input.position.xy + *target_origin;
   if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
     return input.background.color0;
   }
 
   Quad quad = quads[input.quad_id];
   float4 background = background_color(input.background, quad.background,
-                                       quad.bounds, input.position.xy);
+                                       quad.bounds, position);
   bool unrounded = !has_rounded_corners(quad.corner_radii);
 
   // A quad off the pixel grid partly covers the pixels its edges fall through. On the grid
   // this is 1 for every pixel drawn.
-  float coverage = pixel_coverage(input.position.xy, quad.bounds);
+  float coverage = pixel_coverage(position, quad.bounds);
 
   // Fast path when the quad is not rounded and doesn't have any border
   if (!is_shaped(quad)) {
@@ -162,7 +164,7 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
 
   float2 size = float2(quad.bounds.size.width, quad.bounds.size.height);
   float2 half_size = size / 2.0;
-  float2 point = input.position.xy - float2(quad.bounds.origin.x, quad.bounds.origin.y);
+  float2 point = position - float2(quad.bounds.origin.x, quad.bounds.origin.y);
   float2 center_to_point = point - half_size;
 
   // Signed distance field threshold for inclusion of pixels. 0.5 is the
@@ -631,14 +633,16 @@ vertex ShadowFragmentInput shadow_vertex(
 
 fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
                                 constant Shadow *shadows
-                                [[buffer(ShadowInputIndex_Shadows)]]) {
+                                [[buffer(ShadowInputIndex_Shadows)]],
+                                constant float2 *target_origin [[buffer(GlobalInputIndex_TargetOrigin)]]) {
+  float2 position = input.position.xy + *target_origin;
   Shadow shadow = shadows[input.shadow_id];
 
   float alpha;
   if (shadow.shape_bounds.size.width <= 0. || shadow.shape_bounds.size.height <= 0.) {
     alpha = 0.;
   } else if (shadow.blur_radius == 0.) {
-    float distance = quad_sdf(input.position.xy, shadow.shape_bounds,
+    float distance = quad_sdf(position, shadow.shape_bounds,
                               shadow.shape_corner_radii, 0.0);
     alpha = saturate(0.5 - distance);
   } else {
@@ -647,20 +651,20 @@ fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
     float2 center = origin + size / 2.;
     PreparedBlurredRoundedRect blur = {input.blur_shape, input.blur_r1,
                                        input.blur_exponent, input.blur_scale};
-    alpha = blurred_rounded_rect(input.position.xy - center, blur);
+    alpha = blurred_rounded_rect(position - center, blur);
   }
 
   if (shadow.inset != 0u) {
     // The inset shadow is the complement of the (blurred) hole rect, clipped to the element.
     // `saturate(0.5 - d)` gives a 1-pixel antialiased edge: d <= -0.5 -> 1, d >= 0.5 -> 0.
     alpha = 1. - alpha;
-    float element_distance = quad_sdf(input.position.xy, shadow.element_bounds,
+    float element_distance = quad_sdf(position, shadow.element_bounds,
                                       shadow.element_corner_radii, shadow.element_corner_smoothing);
     alpha *= saturate(0.5 - element_distance);
   } else {
     // A drop shadow is clipped to outside the element, the way CSS draws one, so an
     // element with a translucent fill never shows its own shadow through it.
-    float element_distance = quad_sdf(input.position.xy, shadow.element_bounds,
+    float element_distance = quad_sdf(position, shadow.element_bounds,
                                       shadow.element_corner_radii, shadow.element_corner_smoothing);
     alpha *= saturate(0.5 + element_distance);
   }
@@ -694,7 +698,9 @@ vertex UnderlineFragmentInput underline_vertex(
 
 fragment float4 underline_fragment(UnderlineFragmentInput input [[stage_in]],
                                    constant Underline *underlines
-                                   [[buffer(UnderlineInputIndex_Underlines)]]) {
+                                   [[buffer(UnderlineInputIndex_Underlines)]],
+                                   constant float2 *target_origin [[buffer(GlobalInputIndex_TargetOrigin)]]) {
+  float2 position = input.position.xy + *target_origin;
   const float WAVE_FREQUENCY = 2.0;
   const float WAVE_HEIGHT_RATIO = 0.8;
 
@@ -707,7 +713,7 @@ fragment float4 underline_fragment(UnderlineFragmentInput input [[stage_in]],
   float2 origin =
       float2(underline.bounds.origin.x, underline.bounds.origin.y);
 
-  float2 st = ((input.position.xy - origin) / underline.bounds.size.height) -
+  float2 st = ((position - origin) / underline.bounds.size.height) -
               float2(0., 0.5);
   float frequency = (M_PI_F * WAVE_FREQUENCY * underline.thickness) / underline.bounds.size.height;
   float amplitude = (underline.thickness * WAVE_HEIGHT_RATIO) / underline.bounds.size.height;
@@ -803,7 +809,9 @@ vertex PolychromeSpriteFragmentInput polychrome_sprite_vertex(
 fragment float4 polychrome_sprite_fragment(
     PolychromeSpriteFragmentInput input [[stage_in]],
     constant PolychromeSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
+    constant float2 *target_origin [[buffer(GlobalInputIndex_TargetOrigin)]],
     texture2d<float> atlas_texture [[texture(SpriteInputIndex_AtlasTexture)]]) {
+  float2 position = input.position.xy + *target_origin;
   constexpr sampler atlas_texture_sampler(mag_filter::linear,
                                           min_filter::linear);
   float4 color =
@@ -820,7 +828,7 @@ fragment float4 polychrome_sprite_fragment(
     color.b = grayscale;
   }
   float distance =
-      quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii, 0.0);
+      quad_sdf(position, sprite.bounds, sprite.corner_radii, 0.0);
   color.a *= input.opacity * saturate(0.5 - distance);
   return color;
 }
@@ -934,8 +942,10 @@ fragment float4 path_tile_fragment(
     PathTileFragmentInput input [[stage_in]],
     constant PathTile *tiles [[buffer(PathTileInputIndex_Tiles)]],
     constant PathCurve *curves [[buffer(PathTileInputIndex_Curves)]],
-    constant PathPaint *paints [[buffer(PathTileInputIndex_Paints)]]) {
-  float2 center = floor(input.position.xy) + 0.5;
+    constant PathPaint *paints [[buffer(PathTileInputIndex_Paints)]],
+    constant float2 *target_origin [[buffer(GlobalInputIndex_TargetOrigin)]]) {
+  float2 position = input.position.xy + *target_origin;
+  float2 center = floor(position) + 0.5;
   if (input.background.tag == 0u &&
       (any(center < input.curve_box.xy) || any(center > input.curve_box.zw))) {
     return input.background.color0;
@@ -974,7 +984,7 @@ fragment float4 path_tile_fragment(
   }
 
   float4 color = background_color(input.background, paint.color,
-                                  paint.bounds, input.position.xy);
+                                  paint.bounds, position);
   return float4(color.rgb, color.a * coverage);
 }
 
@@ -1521,15 +1531,19 @@ float2 lens_source(float2 position, Backdrop backdrop) {
 fragment BackdropFragmentOutput backdrop_fragment(
     BackdropFragmentInput input [[stage_in]],
     constant Backdrop *backdrops [[buffer(FilterInputIndex_Backdrops)]],
-    constant Size_DevicePixels *viewport_size
-    [[buffer(FilterInputIndex_ViewportSize)]],
+    constant BackdropParams *params [[buffer(FilterInputIndex_Params)]],
+    constant float2 *target_origin [[buffer(GlobalInputIndex_TargetOrigin)]],
     texture2d<float> source [[texture(FilterInputIndex_Source)]]) {
   constexpr sampler source_sampler(mag_filter::linear, min_filter::linear,
                                    address::clamp_to_edge);
   Backdrop backdrop = backdrops[input.backdrop_id];
-  float2 position = input.position.xy;
-  float2 extent = float2(float(viewport_size->width), float(viewport_size->height));
-  float4 sampled = source.sample(source_sampler, lens_source(position, backdrop) / extent);
+  float2 position = input.position.xy + *target_origin;
+  float2 origin = float2(params->origin[0], params->origin[1]);
+  float2 extent = float2(params->extent[0], params->extent[1]);
+  // A pane that goes on past the frame is bent towards what lies out there, where there is no picture.
+  float2 limit = float2(params->limit[0], params->limit[1]);
+  float2 from = min(lens_source(position, backdrop), limit - 0.5);
+  float4 sampled = source.sample(source_sampler, (from - origin) / extent);
   float distance = quad_sdf(position, backdrop.bounds, backdrop.corner_radii, backdrop.corner_smoothing);
   float coverage = saturate(0.5 - distance);
   float luma = dot(sampled.rgb, float3(0.2126, 0.7152, 0.0722));
@@ -1670,26 +1684,26 @@ fragment float4 blit_fragment(
 constant float MASK_TAPS = 8.0;
 
 // A layer's source averaged over what one destination pixel covers of it, each tap held between
-// `low` and `high`. A layer drawn at less than half its size covers more than the two by two
+// `low` and `high`. The source holds the frame from the pixel at `start` on. A layer drawn at less than half its size covers more than the two by two
 // texels one bilinear tap reads, so it takes a grid of taps at most two texels apart, as a mipmap
 // level would, rather than skip most of the picture and shimmer as it shrinks. Past `MASK_TAPS`
 // a side the taps spread further apart.
 float4 mask_sample(texture2d<float> source, float2 source_point, float scale, float2 low,
-                   float2 high, float2 extent) {
+                   float2 high, float2 start, float2 size) {
   constexpr sampler source_sampler(mag_filter::linear, min_filter::linear,
                                    address::clamp_to_edge);
   float footprint = 1.0 / scale;
   float taps = clamp(ceil(footprint * 0.5), 1.0, MASK_TAPS);
   if (taps <= 1.0) {
-    return source.sample(source_sampler, clamp(source_point, low, high) / extent, level(0.0));
+    return source.sample(source_sampler, (clamp(source_point, low, high) - start) / size, level(0.0));
   }
   float spacing = footprint / taps;
   float4 total = float4(0.0);
   for (float row = 0.0; row < taps; row += 1.0) {
     for (float column = 0.0; column < taps; column += 1.0) {
       float2 offset = (float2(column, row) + 0.5 - taps * 0.5) * spacing;
-      total += source.sample(source_sampler, clamp(source_point + offset, low, high) / extent,
-                           level(0.0));
+      total += source.sample(source_sampler,
+                             (clamp(source_point + offset, low, high) - start) / size, level(0.0));
     }
   }
   return total / (taps * taps);
@@ -1700,9 +1714,10 @@ fragment float4 mask_fragment(
     constant MaskParams *params [[buffer(FilterInputIndex_Params)]],
     constant Size_DevicePixels *viewport_size
     [[buffer(FilterInputIndex_ViewportSize)]],
+    constant float2 *target_origin [[buffer(GlobalInputIndex_TargetOrigin)]],
     texture2d<float> source [[texture(FilterInputIndex_Source)]]) {
   float2 extent = float2(float(viewport_size->width), float(viewport_size->height));
-  float2 destination_point = input.position.xy;
+  float2 destination_point = input.position.xy + *target_origin;
   float2 origin = float2(params->transform_origin[0], params->transform_origin[1]);
   float2 translation = float2(params->translation[0], params->translation[1]);
   float2 source_point = origin + (destination_point - translation - origin) / params->scale;
@@ -1765,7 +1780,9 @@ fragment float4 mask_fragment(
   // past it. A pixel centre of an untransformed layer is already inside and does not move.
   float2 low = max(floor(source_origin), float2(0.0)) + 0.5;
   float2 high = min(ceil(source_end), extent) - 0.5;
-  return mask_sample(source, source_point, params->scale, low, max(low, high), extent) *
+  float2 start = float2(params->texture_origin[0], params->texture_origin[1]);
+  float2 size = float2(params->texture_size[0], params->texture_size[1]);
+  return mask_sample(source, source_point, params->scale, low, max(low, high), start, size) *
          coverage * fade * (1.0 - params->dim);
 }
 
