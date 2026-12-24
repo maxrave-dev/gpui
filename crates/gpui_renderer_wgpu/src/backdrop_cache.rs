@@ -9,16 +9,38 @@ use std::hash::Hasher as _;
 
 use crate::layer_cache::{Innermost, push, push_bounds, push_layer_look};
 
+/// How many `Kept` targets each blur level has. Backdrops that stand over each other sample the
+/// same texels of the frame, each a blur of its own, so they are kept in different ones.
+pub(crate) const SHEETS: usize = 2;
+
+/// The texels each backdrop of a run samples: left, top, width and height.
+pub(crate) type Regions = SmallVec<[[u32; 4]; 4]>;
+
 /// What a frame does with one run of backdrops.
 #[derive(Clone)]
 pub(crate) enum Plan {
     /// Blurs what lies under the run as usual.
     Draw,
-    /// Blurs as usual, then copies the part of the result the run samples into the kept target
-    /// and keeps it under this key.
-    Record { hash: u64, key: Vec<u8> },
+    /// Blurs as usual, then copies the parts of the result the run samples into a kept target,
+    /// once the frame found the sheet that has room for them, and keeps them under this key.
+    Record {
+        hash: u64,
+        key: Vec<u8>,
+        sheet: Option<usize>,
+    },
     /// Samples the kept target, which holds the blur an earlier frame made of the same content.
-    Reuse,
+    Reuse { sheet: usize },
+}
+
+impl Plan {
+    /// The sheet the frame reads or writes for the run.
+    pub(crate) fn sheet(&self) -> Option<usize> {
+        match self {
+            Self::Draw => None,
+            Self::Record { sheet, .. } => *sheet,
+            Self::Reuse { sheet } => Some(*sheet),
+        }
+    }
 }
 
 /// One kept blur: which part of the kept target holds it and what it was made from.
@@ -28,8 +50,10 @@ struct Entry {
     key: Vec<u8>,
     /// How many times smaller than the frame the kept target is, as a power of two.
     level: usize,
-    /// The texels of the kept target the copy holds: left, top, width and height.
-    region: [u32; 4],
+    /// Which of the level's kept targets holds it.
+    sheet: usize,
+    /// The texels of the kept target the copy holds.
+    regions: Regions,
     /// Whether the frame being recorded reused or recorded the entry.
     used: bool,
 }
@@ -60,6 +84,11 @@ struct Run {
 /// spares a frame that scrolls what lies under it from building a key it cannot use.
 const SETTLING: u32 = 2;
 const RESAMPLE: u32 = 8;
+
+/// How far from a backdrop, in sigmas of its blur, a change still blurs it again. All that lies
+/// further out weighs 0.6 % of what its edge shows, and less inwards, which no eye tells apart,
+/// while a list that scrolls past a frosted panel at that distance would blur it every frame.
+pub(crate) const SEEN: f32 = 2.5;
 
 /// How much of a layer's contents can reach the pixels a backdrop blurs.
 #[derive(Clone, Copy)]
@@ -114,7 +143,7 @@ impl BackdropCache {
     }
 
     /// Decides what the frame does with the `run`th run of backdrops, whose key is `key`, its blur
-    /// read within `region` of the target `level` times smaller than the frame, and returns the
+    /// read within `regions` of the target `level` times smaller than the frame, and returns the
     /// key's hash with it. A run is copied only once its key held since it was last keyed, so
     /// backdrops over moving content cost no copies.
     pub(crate) fn plan(
@@ -122,7 +151,7 @@ impl BackdropCache {
         run: usize,
         key: &[u8],
         level: usize,
-        region: [u32; 4],
+        regions: &Regions,
     ) -> (Plan, u64) {
         if self.runs.len() <= run {
             self.runs.resize_with(run + 1, Run::default);
@@ -142,18 +171,19 @@ impl BackdropCache {
         let hash = last.hash;
         if let Some(entry) = self.entries.get_mut(&hash)
             && entry.level == level
-            && entry.region == region
+            && entry.regions == *regions
             && (last.matches || entry.key == key)
         {
             entry.used = true;
             last.matches = true;
-            return (Plan::Reuse, hash);
+            return (Plan::Reuse { sheet: entry.sheet }, hash);
         }
         last.matches = false;
-        let plan = match held && region[2] > 0 && region[3] > 0 {
+        let plan = match held && !regions.is_empty() {
             true => Plan::Record {
                 hash,
                 key: key.to_vec(),
+                sheet: None,
             },
             false => Plan::Draw,
         };
@@ -167,27 +197,30 @@ impl BackdropCache {
         }
     }
 
-    /// Keeps the copy just made of `region` of the kept target `level` for the `run`th run of
-    /// backdrops, dropping every entry the copy wrote over.
+    /// Keeps the copy just made of `regions` of the kept target `level` and `sheet` for the
+    /// `run`th run of backdrops, dropping every entry the copy wrote over.
     pub(crate) fn insert(
         &mut self,
         run: usize,
         hash: u64,
         key: Vec<u8>,
         level: usize,
-        region: [u32; 4],
+        sheet: usize,
+        regions: Regions,
     ) {
         if let Some(run) = self.runs.get_mut(run) {
             run.matches = run.hash == hash;
         }
-        self.entries
-            .retain(|_, entry| entry.level != level || !overlaps(entry.region, region));
+        self.entries.retain(|_, entry| {
+            entry.level != level || entry.sheet != sheet || !any_overlap(&entry.regions, &regions)
+        });
         self.entries.insert(
             hash,
             Entry {
                 key,
                 level,
-                region,
+                sheet,
+                regions,
                 used: true,
             },
         );
@@ -216,21 +249,29 @@ pub(crate) fn overlaps(a: [u32; 4], b: [u32; 4]) -> bool {
     a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
 }
 
+/// Whether any region of `a` shares a texel with one of `b`.
+pub(crate) fn any_overlap(a: &[[u32; 4]], b: &[[u32; 4]]) -> bool {
+    a.iter().any(|a| b.iter().any(|b| overlaps(*a, *b)))
+}
+
 /// Writes into `key` everything the frame holds within `region` before `order`, where a run of
 /// backdrops starting at `order` blurs it: every primitive drawn there, in draw order, and every
 /// layer whose composite lands there with as much of its contents as can reach it. A layer that
 /// blurs adds what lies within its blur's reach, a moved or scaled one all of its contents.
 /// Orders themselves are left out, since only the order of what is drawn there matters, so the
-/// key holds while anything elsewhere in the frame comes and goes. `earlier` gives the key hash
-/// of each earlier run of backdrops by the order its run starts at, `None` for one that had none.
+/// key holds while anything elsewhere in the frame comes and goes. `first` is the index of the
+/// run's first backdrop, and `earlier` gives the key hash of each earlier run by the index of its
+/// own, `None` for one that had none: backdrops that blur differently are runs of their own even
+/// where they share an order.
 /// Collects the atlas textures its sprites sample into `scratch.textures`, whose generations the
 /// caller adds. Returns false when the run cannot be kept: it lies inside a layer, or what it
 /// covers includes a path or an earlier run without a key.
 pub(crate) fn write_key(
     scene: &Scene,
     order: DrawOrder,
+    first: usize,
     region: Bounds<ScaledPixels>,
-    earlier: &[(DrawOrder, Option<u64>)],
+    earlier: &[(usize, Option<u64>)],
     scratch: &mut KeyScratch,
     key: &mut Vec<u8>,
 ) -> bool {
@@ -287,49 +328,57 @@ pub(crate) fn write_key(
     }
     // Each list is sorted by order, so one sweep over it finds the innermost layer of every
     // primitive. A primitive whose bounds keep clear of everything that counts is passed over
-    // first, which is most of the frame. A transformed sprite lands wherever its matrix puts it,
-    // so it counts wherever it is.
+    // first, which is most of the frame. A transformed sprite is looked for where its matrix puts
+    // it.
     macro_rules! gather {
-        ($list:expr, $item:expr, $transformed:expr) => {
+        ($list:expr, $item:expr, $lands:expr) => {
+            let before = $list.partition_point(|primitive| primitive.order < order);
+            gather!($list, before, $item, $lands)
+        };
+        ($list:expr, $before:expr, $item:expr, $lands:expr) => {
             let mut innermost = Innermost::default();
-            for (index, primitive) in $list.iter().enumerate() {
-                if primitive.order >= order {
-                    break;
-                }
-                let transformed: bool = ($transformed)(primitive);
-                if !anywhere && !transformed && !near(&primitive.bounds, &cover) {
+            for (index, primitive) in $list[..$before].iter().enumerate() {
+                let bounds: Bounds<ScaledPixels> = ($lands)(primitive);
+                if !anywhere && !near(&bounds, &cover) {
                     continue;
                 }
                 let reach = match innermost.at(scene, primitive.order) {
                     Some(layer) => reach.get(layer).copied().unwrap_or(Reach::All),
                     None => Reach::Within(region),
                 };
-                let counts = match transformed {
-                    true => !matches!(reach, Reach::Out),
-                    false => touches(reach, primitive.bounds, primitive.content_mask.bounds),
-                };
-                if counts {
+                if touches(reach, bounds, primitive.content_mask.bounds) {
                     items.push((primitive.order, $item, index as u32));
                 }
             }
         };
     }
-    gather!(scene.shadows, Item::Shadow, |_| false);
-    gather!(scene.quads, Item::Quad, |_| false);
-    gather!(scene.shaders, Item::Shader, |_| false);
-    gather!(scene.underlines, Item::Underline, |_| false);
+    gather!(scene.shadows, Item::Shadow, |p: &gpui::Shadow| p.bounds);
+    gather!(scene.quads, Item::Quad, |p: &gpui::Quad| p.bounds);
+    gather!(scene.shaders, Item::Shader, |p: &gpui::ShaderQuad| p.bounds);
+    gather!(scene.underlines, Item::Underline, |p: &gpui::Underline| p
+        .bounds);
     gather!(
         scene.monochrome_sprites,
         Item::MonochromeSprite,
-        |p: &gpui::MonochromeSprite| !unit(&p.transformation)
+        |p: &gpui::MonochromeSprite| lands(p.bounds, &p.transformation)
     );
     gather!(
         scene.subpixel_sprites,
         Item::SubpixelSprite,
-        |p: &gpui::SubpixelSprite| !unit(&p.transformation)
+        |p: &gpui::SubpixelSprite| lands(p.bounds, &p.transformation)
     );
-    gather!(scene.polychrome_sprites, Item::PolychromeSprite, |_| false);
-    gather!(scene.backdrops, Item::Backdrop, |_| false);
+    gather!(
+        scene.polychrome_sprites,
+        Item::PolychromeSprite,
+        |p: &gpui::PolychromeSprite| p.bounds
+    );
+    // Every backdrop before the run is drawn before it, those of its own order among them.
+    gather!(
+        scene.backdrops,
+        first,
+        Item::Backdrop,
+        |p: &gpui::Backdrop| p.bounds
+    );
     let paths = scene.paths.partition_point(|path| path.order() < order);
     if scene.paths[..paths].iter().any(|path: &PaintedPath| {
         let reach = match scene.filtered(path.order()) {
@@ -392,7 +441,7 @@ pub(crate) fn write_key(
                 let mut plain = scene.backdrops[index as usize];
                 // What an earlier run shows follows from what lies under it, which its own key
                 // holds.
-                let run = earlier.partition_point(|(start, _)| *start <= plain.order);
+                let run = earlier.partition_point(|(start, _)| *start <= index as usize);
                 let Some(Some(hash)) = run.checked_sub(1).map(|run| earlier[run].1) else {
                     return false;
                 };
@@ -442,12 +491,31 @@ fn near(bounds: &Bounds<ScaledPixels>, area: &Bounds<ScaledPixels>) -> bool {
         && bounds.origin.y.0 + bounds.size.height.0 + 1. > area.origin.y.0
 }
 
-/// Whether a sprite's matrix leaves it where its bounds say.
+/// The area a sprite's matrix puts it within, as `to_device_position_transformed` places its
+/// corners.
 #[inline]
-fn unit(matrix: &gpui::TransformationMatrix) -> bool {
+fn lands(
+    bounds: Bounds<ScaledPixels>,
+    matrix: &gpui::TransformationMatrix,
+) -> Bounds<ScaledPixels> {
     let [[a, b], [c, d]] = matrix.rotation_scale;
     let [x, y] = matrix.translation;
-    a == 1. && b == 0. && c == 0. && d == 1. && x == 0. && y == 0.
+    if a == 1. && b == 0. && c == 0. && d == 1. && x == 0. && y == 0. {
+        return bounds;
+    }
+    let (width, height) = (bounds.size.width.0 / 2., bounds.size.height.0 / 2.);
+    let center = (bounds.origin.x.0 + width, bounds.origin.y.0 + height);
+    let half = (
+        (a * width).abs() + (b * height).abs(),
+        (c * width).abs() + (d * height).abs(),
+    );
+    Bounds {
+        origin: gpui::point(
+            ScaledPixels(a * center.0 + b * center.1 + x - half.0),
+            ScaledPixels(c * center.0 + d * center.1 + y - half.1),
+        ),
+        size: gpui::size(ScaledPixels(half.0 * 2.), ScaledPixels(half.1 * 2.)),
+    }
 }
 
 /// Whether what a primitive drawn within `bounds`, grown by a pixel for rounding, and clipped to
@@ -484,4 +552,33 @@ pub(crate) fn hash(key: &[u8]) -> u64 {
     let mut hasher = FxHasher::default();
     hasher.write(key);
     hasher.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Radians, TransformationMatrix, point, size};
+
+    /// A turned or scaled sprite counts where it lands, not everywhere.
+    #[test]
+    fn a_turned_sprite_lands_around_its_center() {
+        let bounds = Bounds {
+            origin: point(ScaledPixels(100.), ScaledPixels(40.)),
+            size: size(ScaledPixels(20.), ScaledPixels(10.)),
+        };
+        let turned = TransformationMatrix::unit()
+            .translate(bounds.center())
+            .rotate(Radians(std::f32::consts::FRAC_PI_2))
+            .translate(point(ScaledPixels(-110.), ScaledPixels(-45.)));
+        let landed = lands(bounds, &turned);
+        for (got, wanted) in [
+            (landed.origin.x.0, 105.),
+            (landed.origin.y.0, 35.),
+            (landed.size.width.0, 10.),
+            (landed.size.height.0, 20.),
+        ] {
+            assert!((got - wanted).abs() < 0.01, "{landed:?}");
+        }
+        assert!(lands(bounds, &TransformationMatrix::unit()) == bounds);
+    }
 }

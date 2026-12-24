@@ -904,9 +904,13 @@ impl CosmicTextSystemState {
         if let Some(system_fonts) = &mut self.system_fonts {
             let loaded_fonts = &self.loaded_fonts;
             system_fonts.cover(text, &mut self.font_system, |ch| {
-                loaded_fonts
-                    .iter()
-                    .any(|loaded| loaded.font.as_swash().charmap().map(ch) != 0)
+                let has = |loaded: &&LoadedFont| loaded.font.as_swash().charmap().map(ch) != 0;
+                let sign = !shown_as_emoji(ch.encode_utf8(&mut [0; 4]));
+                // A sign the color font is passed over for needs a name even where another font
+                // has it, since cosmic-text would come back to the color font by itself.
+                let passed_over =
+                    |loaded: &LoadedFont| sign && loaded.has_color_glyphs && has(&loaded);
+                !loaded_fonts.iter().any(passed_over) && loaded_fonts.iter().any(|font| has(&font))
             });
         }
         let mut attrs_list = AttrsList::new(&Attrs::new());
@@ -938,6 +942,12 @@ impl CosmicTextSystemState {
             } else {
                 let loaded_fonts = &self.loaded_fonts;
                 let covers = |id: FontId, ch: char| charmap_covers(loaded_fonts, id, ch);
+                let suits = |id: FontId, grapheme: &str| {
+                    shown_as_emoji(grapheme)
+                        || loaded_fonts
+                            .get(id.0)
+                            .is_none_or(|loaded| !loaded.has_color_glyphs)
+                };
                 compute_run_spans(
                     text,
                     offs,
@@ -945,6 +955,7 @@ impl CosmicTextSystemState {
                     run.font_id,
                     &properties.fallback_chain,
                     &covers,
+                    &suits,
                 )
             };
 
@@ -954,6 +965,35 @@ impl CosmicTextSystemState {
                     Some(ix) => &fallback_attrs[ix],
                 };
                 attrs_list.add_span(span.start..span.end, attrs);
+                // Among the fonts that are left cosmic-text takes the one loaded first, which for a
+                // sign that is no picture may be the color font passed over just now.
+                let Some(system_fonts) = self
+                    .system_fonts
+                    .as_ref()
+                    .filter(|_| span.slot.is_none() && !properties.fallback_chain.is_empty())
+                else {
+                    continue;
+                };
+                for (at, grapheme) in text[span.start..span.end].grapheme_indices(true) {
+                    let Some(ch) = grapheme.chars().next().filter(|ch| !ch.is_ascii()) else {
+                        continue;
+                    };
+                    let has = |id: FontId| charmap_covers(&self.loaded_fonts, id, ch);
+                    let chain = &properties.fallback_chain;
+                    let passed_over = chain.iter().any(|(id, _)| has(*id));
+                    if passed_over
+                        && !has(run.font_id)
+                        && let Some(family) = system_fonts.named(ch)
+                        && !chain.iter().any(|(_, listed)| listed.as_ref() == family)
+                    {
+                        let start = span.start + at;
+                        let attrs = primary_attrs
+                            .clone()
+                            .family(cosmic_text::Family::Name(family))
+                            .weight(CosmicWeight::NORMAL);
+                        attrs_list.add_span(start..start + grapheme.len(), &attrs);
+                    }
+                }
             }
             offs = run_end;
         }
@@ -1258,7 +1298,8 @@ struct RunSpan {
 
 /// walks `text[run_offset..run_offset + run_len]` and groups codepoints into
 /// spans. inheriting codepoints stay in the current span so shaping clusters
-/// like emoji zwj sequences and combining marks are not torn apart.
+/// like emoji zwj sequences and combining marks are not torn apart. `suits` says whether a font is
+/// one to draw a grapheme with that it has.
 fn compute_run_spans(
     text: &str,
     run_offset: usize,
@@ -1266,6 +1307,7 @@ fn compute_run_spans(
     primary: FontId,
     fallback_chain: &[(FontId, SharedString)],
     covers: &impl Fn(FontId, char) -> bool,
+    suits: &impl Fn(FontId, &str) -> bool,
 ) -> SmallVec<[RunSpan; 4]> {
     let mut spans = SmallVec::new();
     let run_end = run_offset + run_len;
@@ -1288,7 +1330,8 @@ fn compute_run_spans(
     for (grapheme_idx, grapheme) in run_text.grapheme_indices(true) {
         let abs = run_offset + grapheme_idx;
         let ch = grapheme.chars().next().unwrap_or('\0');
-        let next_slot = pick_covering_slot(ch, span_slot, primary, fallback_chain, covers);
+        let covers = |id: FontId, ch: char| covers(id, ch) && suits(id, grapheme);
+        let next_slot = pick_covering_slot(ch, span_slot, primary, fallback_chain, &covers);
         if next_slot == span_slot {
             continue;
         }
@@ -1350,6 +1393,57 @@ fn pick_covering_slot(
     fallback_chain
         .iter()
         .position(|(fb_id, _)| covers(*fb_id, ch))
+}
+
+/// Whether a grapheme is one that is drawn as a picture: by default, or because it asks for it.
+/// A color font also has many a sign that text shows in its own color, such as a heart or a star
+/// in a title, which stays with the other fonts.
+fn shown_as_emoji(grapheme: &str) -> bool {
+    // The characters below U+1F000 with the property Emoji_Presentation (emoji-data.txt).
+    const PICTURES: [(u32, u32); 33] = [
+        (0x231A, 0x231B),
+        (0x23E9, 0x23EC),
+        (0x23F0, 0x23F0),
+        (0x23F3, 0x23F3),
+        (0x25FD, 0x25FE),
+        (0x2614, 0x2615),
+        (0x2648, 0x2653),
+        (0x267F, 0x267F),
+        (0x2693, 0x2693),
+        (0x26A1, 0x26A1),
+        (0x26AA, 0x26AB),
+        (0x26BD, 0x26BE),
+        (0x26C4, 0x26C5),
+        (0x26CE, 0x26CE),
+        (0x26D4, 0x26D4),
+        (0x26EA, 0x26EA),
+        (0x26F2, 0x26F3),
+        (0x26F5, 0x26F5),
+        (0x26FA, 0x26FA),
+        (0x26FD, 0x26FD),
+        (0x2705, 0x2705),
+        (0x270A, 0x270B),
+        (0x2728, 0x2728),
+        (0x274C, 0x274C),
+        (0x274E, 0x274E),
+        (0x2753, 0x2755),
+        (0x2757, 0x2757),
+        (0x2795, 0x2797),
+        (0x27B0, 0x27B0),
+        (0x27BF, 0x27BF),
+        (0x2B1B, 0x2B1C),
+        (0x2B50, 0x2B50),
+        (0x2B55, 0x2B55),
+    ];
+    if grapheme.contains('\u{FE0E}') {
+        return false;
+    }
+    let first = grapheme.chars().next().map_or(0, u32::from);
+    first >= 0x1F000
+        || grapheme.contains('\u{FE0F}')
+        || PICTURES
+            .iter()
+            .any(|(from, to)| (*from..=*to).contains(&first))
 }
 
 fn charmap_covers(loaded_fonts: &[LoadedFont], id: FontId, ch: char) -> bool {
@@ -2143,7 +2237,7 @@ mod tests {
         let fb: SmallVec<[(FontId, SharedString); 4]> = SmallVec::new();
         let covers = |_: FontId, _: char| false;
         let text = "hello";
-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers, &|_, _| true);
         assert_eq!(spans.as_slice(), &[span(0, text.len(), None, primary)]);
     }
 
@@ -2160,7 +2254,7 @@ mod tests {
             }
         };
         let text = "a字b";
-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers, &|_, _| true);
         // '字' is 3 bytes so split is at 1 then 4.
         assert_eq!(
             spans.as_slice(),
@@ -2187,7 +2281,9 @@ mod tests {
         let text = "xx字y";
         let run_offset = 2;
         let run_len = text.len() - run_offset;
-        let spans = compute_run_spans(text, run_offset, run_len, primary, &fb, &covers);
+        let spans = compute_run_spans(text, run_offset, run_len, primary, &fb, &covers, &|_, _| {
+            true
+        });
         assert_eq!(
             spans.as_slice(),
             &[span(2, 5, Some(0), fid(1)), span(5, 6, None, primary)]
@@ -2210,7 +2306,7 @@ mod tests {
         };
         // \u{0905} devanagari short a + \u{0902} candrabindu mark.
         let text = "\u{0905}\u{0902}";
-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers, &|_, _| true);
         assert_eq!(spans.as_slice(), &[span(0, text.len(), Some(0), fid(1))]);
     }
 
@@ -2222,7 +2318,7 @@ mod tests {
         let covers = |id: FontId, ch: char| id == fid(1) && ch != '\u{200D}';
         // family zwj sequence woman zwj girl.
         let text = "\u{1F469}\u{200D}\u{1F467}";
-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers, &|_, _| true);
         assert_eq!(spans.as_slice(), &[span(0, text.len(), Some(0), fid(1))]);
     }
 
@@ -2238,8 +2334,81 @@ mod tests {
             }
         };
         let text = "字字字";
-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers, &|_, _| true);
         assert_eq!(spans.as_slice(), &[span(0, text.len(), Some(0), fid(1))]);
+    }
+
+    /// The same with the fonts of the system, whichever of them earlier text has loaded.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sign_stays_text_after_text_in_another_script() -> Result<()> {
+        const COLOR: &str = "Noto Color Emoji";
+        let text_system = CosmicTextSystem::new("IBM Plex Sans");
+        if !text_system
+            .all_font_names()
+            .iter()
+            .any(|name| name == COLOR)
+        {
+            return Ok(());
+        }
+        text_system.add_fonts(vec![Cow::Borrowed(IBM_PLEX)])?;
+        let font_id = text_system.font_id(&Font {
+            weight: gpui::FontWeight::MEDIUM,
+            fallbacks: Some(FontFallbacks::from_fonts(vec![COLOR.into()])),
+            ..gpui::font("IBM Plex Sans")
+        })?;
+        let pictures = |text: &str| {
+            let runs = [FontRun {
+                len: text.len(),
+                font_id,
+                letter_spacing: Default::default(),
+            }];
+            let line = text_system.layout_line(text, gpui::px(16.), &runs);
+            let glyphs = line.runs.iter().flat_map(|run| run.glyphs.iter());
+            glyphs.filter(|glyph| glyph.is_emoji).count()
+        };
+        for (text, wanted) in [
+            ("日本", 0),
+            ("Love ♥", 0),
+            ("☀", 0),
+            ("🎧", 1),
+            ("✔ ♥ 🇪🇸", 1),
+        ] {
+            assert_eq!(pictures(text), wanted, "{text}");
+        }
+        Ok(())
+    }
+
+    /// A listed color font draws pictures and leaves the signs of a text to the other fonts.
+    #[test]
+    fn a_color_font_draws_only_what_is_shown_as_emoji() {
+        for picture in [
+            "🇪🇸",
+            "🎧",
+            "⭐",
+            "❤\u{FE0F}",
+            "👨\u{200D}👩\u{200D}👧",
+            "⚡",
+        ] {
+            assert!(shown_as_emoji(picture), "{picture}");
+        }
+        for sign in ["♥", "★", "☀", "✔", "▶", "é", "日", "⚡\u{FE0E}"] {
+            assert!(!shown_as_emoji(sign), "{sign}");
+        }
+        let (primary, color) = (FontId(0), FontId(1));
+        let fb = [(color, SharedString::from("color"))];
+        let covers = |id: FontId, ch: char| match id == color {
+            true => !ch.is_ascii(),
+            false => ch.is_ascii(),
+        };
+        let suits = |id: FontId, grapheme: &str| id != color || shown_as_emoji(grapheme);
+        let text = "I ♥ 🎧";
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers, &suits);
+        let drawn = |span: &RunSpan| (&text[span.start..span.end], span.slot);
+        assert_eq!(
+            spans.iter().map(drawn).collect::<Vec<_>>(),
+            [("I ♥ ", None), ("🎧", Some(0))]
+        );
     }
 
     #[test]
@@ -2247,7 +2416,7 @@ mod tests {
         let primary = fid(0);
         let fb = chain(&[1]);
         let covers = |_: FontId, _: char| true;
-        let spans = compute_run_spans("anything", 3, 0, primary, &fb, &covers);
+        let spans = compute_run_spans("anything", 3, 0, primary, &fb, &covers, &|_, _| true);
         assert!(spans.is_empty());
     }
 }

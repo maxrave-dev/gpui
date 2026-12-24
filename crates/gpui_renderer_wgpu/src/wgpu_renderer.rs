@@ -7,8 +7,8 @@ use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
     AtlasTextureId, BLUR_LEVELS, Backdrop, BlurPasses, Bounds, DEPTH_PREPASS, DOWN_VARIANCE,
-    DevicePixels, DrawOrder, GAUSSIAN_REACH, GpuSpecs, LayerEffect, PaintedPath, PathCurve,
-    PathPaint, PathTile, PrimitiveBatch, Pyramid, ScaledPixels, Scene, ShaderId, Size,
+    DevicePixels, GAUSSIAN_REACH, GpuSpecs, LayerEffect, PaintedPath, PathCurve, PathPaint,
+    PathTile, PrimitiveBatch, Pyramid, ScaledPixels, Scene, ShaderId, Size,
     get_gamma_correction_ratios, point, quad_depth, quad_depth_scale, size,
 };
 use gpui_util::collections::FxHashMap;
@@ -442,8 +442,9 @@ enum FilterTarget {
     /// level's size.
     Spread(usize),
     /// Holds the blurs a run of backdrops sampled in an earlier frame, at the size of the blur
-    /// level they were sampled from, each where the frame put it. See [`BackdropCache`].
-    Kept(usize),
+    /// level they were sampled from, each where the frame put it, by that level and its sheet.
+    /// See [`BackdropCache`].
+    Kept(usize, usize),
     /// Where the frame draws the contents of its lifted layers before its other passes, each
     /// layer in a part of its own, by lift slot. See [`Lift`].
     Lift(usize),
@@ -455,7 +456,7 @@ impl FilterTarget {
     /// How many times smaller than the frame the target is on each side.
     fn shrink(self) -> u32 {
         match self {
-            Self::Level(level) | Self::Spread(level) | Self::Kept(level) => 1 << level,
+            Self::Level(level) | Self::Spread(level) | Self::Kept(level, _) => 1 << level,
             Self::Frame
             | Self::Layer(_)
             | Self::Scratch
@@ -473,7 +474,7 @@ impl FilterTarget {
             Self::Level(level) => format!("blur_{level}"),
             Self::Scratch => "blur_scratch".into(),
             Self::Spread(level) => format!("blur_spread_{level}"),
-            Self::Kept(level) => format!("backdrop_kept_{level}"),
+            Self::Kept(level, sheet) => format!("backdrop_kept_{level}_{sheet}"),
             Self::Lift(slot) => format!("filter_lift_{slot}"),
             Self::LiftAcross(slot) => format!("filter_lift_across_{slot}"),
         }
@@ -637,7 +638,7 @@ struct BackdropPlan {
     /// The `Kept` target the run's blur is kept in, by its level.
     level: usize,
     /// The texels of the blur the run samples, in that target.
-    region: [u32; 4],
+    regions: backdrop_cache::Regions,
 }
 
 /// Offscreen targets used to blur and mask what has already been drawn. Each one is allocated
@@ -651,7 +652,7 @@ struct FilterTargets {
     levels: [Option<Scratch>; BLUR_LEVELS + 1],
     spreads: [Option<Scratch>; BLUR_LEVELS + 1],
     scratch: Option<Scratch>,
-    kept: [Option<Scratch>; BLUR_LEVELS + 1],
+    kept: [[Option<Scratch>; backdrop_cache::SHEETS]; BLUR_LEVELS + 1],
     lift: [Option<Scratch>; LIFT_SLOTS],
     lift_across: [Option<Scratch>; LIFT_SLOTS],
 }
@@ -665,7 +666,7 @@ impl FilterTargets {
             FilterTarget::Level(level) => &mut self.levels[level],
             FilterTarget::Scratch => &mut self.scratch,
             FilterTarget::Spread(level) => &mut self.spreads[level],
-            FilterTarget::Kept(level) => &mut self.kept[level],
+            FilterTarget::Kept(level, sheet) => &mut self.kept[level][sheet],
             FilterTarget::Lift(slot) => &mut self.lift[slot],
             FilterTarget::LiftAcross(slot) => &mut self.lift_across[slot],
         }
@@ -679,7 +680,7 @@ impl FilterTargets {
             .chain(self.levels.iter())
             .chain(self.spreads.iter())
             .chain(std::iter::once(&self.scratch))
-            .chain(self.kept.iter())
+            .chain(self.kept.iter().flatten())
             .chain(self.lift.iter())
             .chain(self.lift_across.iter())
             .flatten()
@@ -693,7 +694,7 @@ impl FilterTargets {
             .chain(self.levels.iter_mut())
             .chain(self.spreads.iter_mut())
             .chain(std::iter::once(&mut self.scratch))
-            .chain(self.kept.iter_mut())
+            .chain(self.kept.iter_mut().flatten())
             .chain(self.lift.iter_mut())
             .chain(self.lift_across.iter_mut())
     }
@@ -796,7 +797,7 @@ impl WgpuResources {
                 .is_some_and(|scratch| now.duration_since(scratch.used) >= IDLE_RELEASE)
         };
         // The kept blurs go with the target that holds them.
-        if self.filter_targets.kept.iter().any(idle) {
+        if self.filter_targets.kept.iter().flatten().any(idle) {
             self.backdrop_cache.clear();
         }
         for slot in self.filter_targets.slots() {
@@ -2452,7 +2453,7 @@ impl WgpuRendererCore {
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC
             }
-            (FilterTarget::Kept(_), _) => {
+            (FilterTarget::Kept(..), _) => {
                 wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
             }
             _ => wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
@@ -3154,7 +3155,7 @@ impl WgpuRendererCore {
         let mirrored = self
             .backdrop_plans
             .iter()
-            .any(|planned| !matches!(planned.plan, backdrop_cache::Plan::Reuse))
+            .any(|planned| !matches!(planned.plan, backdrop_cache::Plan::Reuse { .. }))
             || overscanned;
         let main_view = match mirrored {
             true => self.filter_view(FilterTarget::Frame),
@@ -3422,12 +3423,21 @@ impl WgpuRendererCore {
                                     &mut planned.plan,
                                     backdrop_cache::Plan::Draw,
                                 );
-                                (plan, run, planned.level, planned.region)
+                                (
+                                    plan,
+                                    run,
+                                    planned.level,
+                                    std::mem::take(&mut planned.regions),
+                                )
                             });
-                        let (plan, run, level, region) =
-                            planned.unwrap_or((backdrop_cache::Plan::Draw, 0, 0, [0; 4]));
-                        if let backdrop_cache::Plan::Reuse = plan {
-                            let kept = self.filter_view(FilterTarget::Kept(level));
+                        let (plan, run, level, regions) = planned.unwrap_or((
+                            backdrop_cache::Plan::Draw,
+                            0,
+                            0,
+                            Default::default(),
+                        ));
+                        if let backdrop_cache::Plan::Reuse { sheet } = plan {
+                            let kept = self.filter_view(FilterTarget::Kept(level, sheet));
                             self.draw_backdrops(
                                 &instance_bindings.backdrops,
                                 &kept,
@@ -3467,7 +3477,12 @@ impl WgpuRendererCore {
                                 &mut instance_offset,
                             )?,
                         };
-                        if let backdrop_cache::Plan::Record { hash, key } = plan {
+                        if let backdrop_cache::Plan::Record {
+                            hash,
+                            key,
+                            sheet: Some(sheet),
+                        } = plan
+                        {
                             self.keep_backdrop(
                                 &mut encoder,
                                 &blurred,
@@ -3475,7 +3490,8 @@ impl WgpuRendererCore {
                                 hash,
                                 key,
                                 level,
-                                region,
+                                sheet,
+                                regions,
                             );
                         }
                         pass = Self::resume_pass(
@@ -4522,40 +4538,47 @@ impl WgpuRendererCore {
         }
         let mut key = std::mem::take(&mut self.backdrop_key);
         let mut scratch = std::mem::take(&mut self.backdrop_scratch);
-        let mut earlier: SmallVec<[(DrawOrder, Option<u64>); 4]> = SmallVec::new();
+        let mut earlier: SmallVec<[(usize, Option<u64>); 4]> = SmallVec::new();
         for batch in batches {
             let PrimitiveBatch::Backdrops(range) = batch else {
                 continue;
             };
             let range = range.clone();
             let blur = self.backdrop_blur(&scene.backdrops[range.clone()], scene.coarse_backdrops);
-            let (level, region) = match blur.soft {
-                // The B-spline reads two texels of the deepest level past the one a pixel falls
-                // in, as far as the blur's last pass writes.
-                Some(soft) => (
-                    soft.levels,
-                    self.scissor(
-                        blur.clip
-                            .unwrap_or_default()
-                            .dilate(ScaledPixels(soft.along_margin())),
-                        1 << soft.levels,
-                    ),
-                ),
-                None => (
-                    0,
-                    self.scissor(blur.clip.unwrap_or_default().dilate(ScaledPixels(2.)), 1),
-                ),
+            // The B-spline reads two texels of the deepest level past the one a pixel falls in, as
+            // far as the blur's last pass writes.
+            let (level, spare) = match blur.soft {
+                Some(soft) => (soft.levels, soft.along_margin()),
+                None => (0, 2.),
             };
+            // Each backdrop's own texels rather than the area around them all, which others of the
+            // frame stand in.
+            let regions: backdrop_cache::Regions = scene.backdrops[range.clone()]
+                .iter()
+                .map(|backdrop| {
+                    // A lens that bends further than the backdrop is wide looks out past its edge.
+                    let side = backdrop
+                        .bounds
+                        .size
+                        .width
+                        .0
+                        .min(backdrop.bounds.size.height.0);
+                    let past = (backdrop.lens_amount - side).max(0.);
+                    let reach = ScaledPixels(spare + past);
+                    self.scissor(backdrop.bounds.dilate(reach), 1 << level)
+                })
+                .filter(|[_, _, width, height]| *width > 0 && *height > 0)
+                .collect();
             let order = scene.backdrops[range.start].order;
             let run = plans.len();
             if !self.resources.backdrop_cache.keys(run) {
                 self.resources.backdrop_cache.skip(run);
-                earlier.push((order, None));
+                earlier.push((range.start, None));
                 plans.push(BackdropPlan {
                     first: range.start,
                     plan: backdrop_cache::Plan::Draw,
                     level,
-                    region,
+                    regions,
                 });
                 continue;
             }
@@ -4563,7 +4586,10 @@ impl WgpuRendererCore {
                 backdrop_cache::write_key(
                     scene,
                     order,
-                    clip.dilate(ScaledPixels(blur.margin.0 + 2.)),
+                    range.start,
+                    clip.dilate(ScaledPixels(
+                        (blur.margin.0 + 2.).min(blur.sigma * backdrop_cache::SEEN),
+                    )),
                     &earlier,
                     &mut scratch,
                     &mut key,
@@ -4579,14 +4605,19 @@ impl WgpuRendererCore {
                     layer_cache::push(&mut key, &blur.sigma.to_bits());
                     layer_cache::push(&mut key, &blur.soft.map_or(0, |soft| soft.sigma.to_bits()));
                     layer_cache::push(&mut key, &(level as u32));
-                    layer_cache::push(&mut key, &region);
-                    let (plan, hash) = self.resources.backdrop_cache.plan(run, &key, level, region);
-                    earlier.push((order, Some(hash)));
+                    for region in &regions {
+                        layer_cache::push(&mut key, region);
+                    }
+                    let (plan, hash) = self
+                        .resources
+                        .backdrop_cache
+                        .plan(run, &key, level, &regions);
+                    earlier.push((range.start, Some(hash)));
                     plan
                 }
                 false => {
                     self.resources.backdrop_cache.skip(run);
-                    earlier.push((order, None));
+                    earlier.push((range.start, None));
                     backdrop_cache::Plan::Draw
                 }
             };
@@ -4594,20 +4625,24 @@ impl WgpuRendererCore {
                 first: range.start,
                 plan,
                 level,
-                region,
+                regions,
             });
         }
-        // A copy must not land where another run of the frame samples a kept blur.
+        // A copy must not land where another run of the frame keeps or samples a blur.
         for index in 0..plans.len() {
-            let clashes = matches!(plans[index].plan, backdrop_cache::Plan::Record { .. })
-                && plans.iter().enumerate().any(|(other, planned)| {
-                    other != index
-                        && !matches!(planned.plan, backdrop_cache::Plan::Draw)
+            if !matches!(plans[index].plan, backdrop_cache::Plan::Record { .. }) {
+                continue;
+            }
+            let free = (0..backdrop_cache::SHEETS).find(|sheet| {
+                !plans.iter().any(|planned| {
+                    planned.plan.sheet() == Some(*sheet)
                         && planned.level == plans[index].level
-                        && backdrop_cache::overlaps(planned.region, plans[index].region)
-                });
-            if clashes {
-                plans[index].plan = backdrop_cache::Plan::Draw;
+                        && backdrop_cache::any_overlap(&planned.regions, &plans[index].regions)
+                })
+            });
+            match &mut plans[index].plan {
+                backdrop_cache::Plan::Record { sheet, .. } if free.is_some() => *sheet = free,
+                plan => *plan = backdrop_cache::Plan::Draw,
             }
         }
         self.backdrop_key = key;
@@ -4615,7 +4650,7 @@ impl WgpuRendererCore {
         self.backdrop_plans = plans;
     }
 
-    /// Copies `region` of the `run`th run's blur into its `Kept` target and keeps it under
+    /// Copies `regions` of the `run`th run's blur into its `Kept` target and keeps them under
     /// `hash`.
     fn keep_backdrop(
         &mut self,
@@ -4625,7 +4660,8 @@ impl WgpuRendererCore {
         hash: u64,
         key: Vec<u8>,
         level: usize,
-        region: [u32; 4],
+        sheet: usize,
+        regions: backdrop_cache::Regions,
     ) {
         let Some(source) = self
             .resources
@@ -4635,7 +4671,7 @@ impl WgpuRendererCore {
         else {
             return;
         };
-        let kept = self.filter_view(FilterTarget::Kept(level));
+        let kept = self.filter_view(FilterTarget::Kept(level, sheet));
         let Some(target) = self
             .resources
             .filter_targets
@@ -4644,34 +4680,35 @@ impl WgpuRendererCore {
         else {
             return;
         };
-        let [left, top, width, height] = region;
-        let origin = wgpu::Origin3d {
-            x: left,
-            y: top,
-            z: 0,
-        };
-        encoder.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &source,
-                mip_level: 0,
-                origin,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture: &target,
-                mip_level: 0,
-                origin,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
+        for &[left, top, width, height] in &regions {
+            let origin = wgpu::Origin3d {
+                x: left,
+                y: top,
+                z: 0,
+            };
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &source,
+                    mip_level: 0,
+                    origin,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &target,
+                    mip_level: 0,
+                    origin,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         self.resources
             .backdrop_cache
-            .insert(run, hash, key, level, region);
+            .insert(run, hash, key, level, sheet, regions);
     }
 
     /// The part of the frame a layer's composite reads of its blurred result, which lies within
@@ -7197,6 +7234,111 @@ mod tests {
                 "software {software}: a change under the bar blurs it again"
             );
         }
+        Ok(())
+    }
+
+    /// Backdrops of one run keep their blurs with those of other runs between them, and with one
+    /// that stands over another of them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_reuses_backdrop_blurs_among_each_other() -> anyhow::Result<()> {
+        let size = device_size(240, 200);
+        let square = |x: f32, y: f32, side: f32| Bounds {
+            origin: point(ScaledPixels(x), ScaledPixels(y)),
+            size: gpui::size(ScaledPixels(side), ScaledPixels(side)),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 240.0, 200.0, gpui::white()));
+        scene.insert_primitive(solid_quad(10.0, 10.0, 120.0, 150.0, gpui::red()));
+        let glass = |scene: &mut Scene, bounds: Bounds<ScaledPixels>| {
+            scene.insert_primitive(gpui::Backdrop {
+                blur: 5.,
+                opacity: 1.,
+                bounds,
+                content_mask: ContentMask {
+                    bounds: square(0., 0., 240.),
+                },
+                saturation: 1.,
+                ..Default::default()
+            });
+        };
+        glass(&mut scene, square(0., 0., 40.));
+        glass(&mut scene, square(120., 120., 60.));
+        scene.insert_primitive(solid_quad(20.0, 20.0, 50.0, 50.0, gpui::blue()));
+        glass(&mut scene, square(60., 60., 30.));
+        scene.insert_primitive(solid_quad(70.0, 70.0, 10.0, 10.0, gpui::green()));
+        glass(&mut scene, square(75., 75., 30.));
+        scene.finish();
+        let runs = scene
+            .batches()
+            .filter(|batch| matches!(batch, PrimitiveBatch::Backdrops(_)))
+            .count();
+        assert_eq!(runs, 3);
+
+        for software in [false, true] {
+            let mut renderer =
+                WgpuHeadlessRenderer::with_software(wgpu::CompositeAlphaMode::Opaque, software)?;
+            let drawn = renderer.render_scene_to_image(&scene, size)?;
+            for frame in 0..3 {
+                let image = renderer.render_scene_to_image(&scene, size)?;
+                assert!(image == drawn, "software {software}: frame {frame}");
+                assert_eq!(
+                    renderer.core.resources.backdrop_cache.len(),
+                    runs,
+                    "software {software}: frame {frame} keeps every blur"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Two backdrops that blur differently can share an order and are two runs all the same. What
+    /// changes under the wider one still blurs a third again that stands over it, and one beside it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_tells_backdrops_of_one_order_apart() -> anyhow::Result<()> {
+        let size = device_size(240, 200);
+        let area = |x: f32, y: f32, width: f32, height: f32| Bounds {
+            origin: point(ScaledPixels(x), ScaledPixels(y)),
+            size: gpui::size(ScaledPixels(width), ScaledPixels(height)),
+        };
+        let scene = |under: gpui::Hsla| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0.0, 0.0, 240.0, 200.0, gpui::white()));
+            scene.insert_primitive(solid_quad(48.0, 8.0, 24.0, 36.0, under));
+            for (blur, bounds) in [
+                (14., area(0., 0., 120., 60.)),
+                (5., area(0., 62., 120., 60.)),
+                (4.6, area(8., 10., 26., 26.)),
+            ] {
+                scene.insert_primitive(gpui::Backdrop {
+                    blur,
+                    opacity: 1.,
+                    bounds,
+                    content_mask: ContentMask {
+                        bounds: area(0., 0., 240., 200.),
+                    },
+                    saturation: 1.,
+                    ..Default::default()
+                });
+            }
+            scene.finish();
+            scene
+        };
+        let (before, after) = (scene(gpui::white()), scene(gpui::black()));
+        assert_eq!(before.backdrops[0].order, before.backdrops[1].order);
+
+        let mut renderer = WgpuHeadlessRenderer::with_alpha_mode(wgpu::CompositeAlphaMode::Opaque)?;
+        for _ in 0..3 {
+            renderer.render_scene_to_image(&before, size)?;
+        }
+        let changed = renderer.render_scene_to_image(&after, size)?;
+        let fresh = WgpuHeadlessRenderer::with_alpha_mode(wgpu::CompositeAlphaMode::Opaque)?
+            .render_scene_to_image(&after, size)?;
+        assert!(
+            changed == fresh,
+            "a kept blur shows what is no longer there"
+        );
         Ok(())
     }
 

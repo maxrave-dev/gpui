@@ -2,7 +2,7 @@ use cosmic_text::{
     FontSystem,
     fontdb::{Database, FaceInfo, ID, Source},
 };
-use gpui_util::collections::FxHashSet;
+use gpui_util::collections::{FxHashMap, FxHashSet};
 use std::path::Path;
 
 /// The installed fonts, kept out of cosmic-text's database until a family is asked for by name or
@@ -12,6 +12,8 @@ pub(crate) struct SystemFonts {
     pub(crate) catalog: Database,
     activated: FxHashSet<ID>,
     looked_up: FxHashSet<char>,
+    /// The family fontconfig named for a character it was asked about.
+    named: FxHashMap<char, String>,
 }
 
 impl SystemFonts {
@@ -23,6 +25,7 @@ impl SystemFonts {
             catalog,
             activated: FxHashSet::default(),
             looked_up: FxHashSet::default(),
+            named: FxHashMap::default(),
         };
         (font_system, fonts)
     }
@@ -64,8 +67,14 @@ impl SystemFonts {
             });
             if let Some(family) = family {
                 self.activate_family(&family, font_system);
+                self.named.insert(ch, family);
             }
         }
+    }
+
+    /// The family [`Self::cover`] found for `ch`.
+    pub(crate) fn named(&self, ch: char) -> Option<&str> {
+        self.named.get(&ch).map(String::as_str)
     }
 }
 
