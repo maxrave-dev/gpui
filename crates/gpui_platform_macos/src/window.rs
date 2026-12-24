@@ -3018,6 +3018,7 @@ extern "C" fn handle_key_event(
     let Some(event) = event else {
         return Bool::NO;
     };
+    lock.renderer.touched();
 
     let run_callback = |event: PlatformInput| -> Bool {
         let mut callback = window_state.as_ref().lock().event_callback.take();
@@ -3180,6 +3181,14 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
     let event = unsafe { platform_input_from_native(native_event, Some(window_height)) };
 
     if let Some(mut event) = event {
+        let is_hover = match &event {
+            PlatformInput::MouseMove(moved) => moved.pressed_button.is_none(),
+            PlatformInput::MouseExited(_) => true,
+            _ => false,
+        };
+        if !is_hover {
+            lock.renderer.touched();
+        }
         // AppKit unhides the cursor on the next mouse movement; mirror that here.
         if matches!(
             event,

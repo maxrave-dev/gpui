@@ -7,7 +7,7 @@ use gpui_util::collections::FxHashMap;
 use std::hash::{Hash as _, Hasher as _};
 
 /// Whole device pixels, from the first to one past the last.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub(crate) struct Rect {
     pub(crate) x0: i32,
     pub(crate) y0: i32,
@@ -100,6 +100,8 @@ pub(crate) struct Item {
     pub(crate) hash: u64,
     /// The pixels it can change.
     pub(crate) rect: Rect,
+    /// Its own place, whatever its layers make of it.
+    pub(crate) own: Rect,
     /// The layer it is drawn in.
     pub(crate) layer: Option<u32>,
 }
@@ -237,7 +239,8 @@ pub(crate) fn items(scene: &Scene, stamp: &dyn Fn(&AtlasTile) -> u64) -> Vec<Ite
     let mut push =
         |order: u32, kind: Kind, index: usize, bounds: Bounds<ScaledPixels>, hash: u64| {
             let layer = scene.filtered(order);
-            let mut rect = Rect::around(bounds);
+            let own = Rect::around(bounds);
+            let mut rect = own;
             let mut hash = hash;
             if let Some(layer) = layer.map(|layer| &layers[layer]) {
                 rect = layer.shown.unwrap_or_else(|| rect.cut(layer.clip));
@@ -250,6 +253,7 @@ pub(crate) fn items(scene: &Scene, stamp: &dyn Fn(&AtlasTile) -> u64) -> Vec<Ite
                     index: index as u32,
                     hash,
                     rect,
+                    own,
                     layer: layer.map(|layer| layer as u32),
                 });
             }

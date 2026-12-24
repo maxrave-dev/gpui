@@ -1000,7 +1000,7 @@ impl MetalRenderer {
             return;
         }
         let pictures =
-            crate::patches::Camera::picture(&mut Photographer(self, size), scene, &parts);
+            crate::patches::Camera::picture(&mut Photographer(self, size), scene, &parts, false);
         if let Some(there) = self.patches.leave(pictures) {
             let block = RcBlock::new(move |_: ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {
                 there.store(true, Ordering::Release);
@@ -1015,6 +1015,12 @@ impl MetalRenderer {
     #[cfg(target_os = "macos")]
     pub fn insist_on_frame(&mut self) {
         self.patches.insisted = true;
+    }
+
+    /// The user clicked, typed or scrolled: until a little after, large parts of the window that move are Metal's.
+    #[cfg(target_os = "macos")]
+    pub fn touched(&mut self) {
+        self.patches.touched = Some(Instant::now());
     }
 
     /// The colors of the screen the window is on, which are those the layer's numbers stand for
@@ -2982,9 +2988,14 @@ impl crate::patches::Camera for Photographer<'_> {
         &mut self,
         scene: &Scene,
         parts: &[crate::still::Rect],
+        alone: bool,
     ) -> Option<Vec<crate::paint::Canvas>> {
         let Self(renderer, extent) = self;
-        match renderer.offscreen(scene, *extent) {
+        let opaque = renderer.opaque;
+        renderer.opaque = opaque && !alone;
+        let texture = renderer.offscreen(scene, *extent);
+        renderer.opaque = opaque;
+        match texture {
             Ok(texture) => Some(
                 parts
                     .iter()
@@ -3006,6 +3017,7 @@ fn read_part(
     part: crate::still::Rect,
 ) -> crate::paint::Canvas {
     let mut canvas = crate::paint::Canvas::new(part, [0; 4]);
+    canvas.uses(part);
     let region = MTLRegion {
         origin: MTLOrigin {
             x: part.x0 as usize,

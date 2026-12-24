@@ -11,7 +11,7 @@ use objc2_metal::{
     MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 use parking_lot::Mutex;
-use std::{borrow::Cow, ptr::NonNull, sync::Arc};
+use std::{borrow::Cow, ops::Range, ptr::NonNull, sync::Arc};
 
 const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
     width: DevicePixels(1024),
@@ -118,8 +118,13 @@ impl MetalAtlas {
         })
     }
 
-    /// The bytes of a tile, row after row, and how many a pixel has. None if its texture is gone.
-    pub(crate) fn read(&self, tile: &AtlasTile) -> Option<(Vec<u8>, usize)> {
+    /// The bytes of a tile and of what lies up to `around` texels beside it, row after row, how many a pixel has, and
+    /// which texels they are: across and down, counted from the corner of the tile. None if its texture is gone.
+    pub(crate) fn read(
+        &self,
+        tile: &AtlasTile,
+        around: usize,
+    ) -> Option<(Vec<u8>, usize, [Range<i32>; 2])> {
         let texture = self.metal_texture(tile.texture_id)?;
         let each = match tile.texture_id.kind {
             AtlasTextureKind::Monochrome => 1,
@@ -137,6 +142,15 @@ impl MetalAtlas {
         {
             return None;
         }
+        let read = [(x, width, texture.width()), (y, height, texture.height())].map(
+            |(start, length, side)| {
+                let end = (start + length + around).min(side) as i32 - start as i32;
+                -(start.min(around) as i32)..end
+            },
+        );
+        let [x, y] = [(x, &read[0]), (y, &read[1])]
+            .map(|(start, read)| start - read.start.unsigned_abs() as usize);
+        let [width, height] = read.each_ref().map(|read| read.len());
         let mut bytes = vec![0; width * height * each];
         let region = MTLRegion {
             origin: MTLOrigin { x, y, z: 0 },
@@ -155,7 +169,7 @@ impl MetalAtlas {
                 0,
             );
         }
-        Some((bytes, each))
+        Some((bytes, each, read))
     }
 }
 
