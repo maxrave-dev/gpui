@@ -60,6 +60,7 @@ pub struct D3D11Renderer {
 
     width: u32,
     height: u32,
+    corner_radius: f32,
 
     /// Whether we want to skip drwaing due to device lost events.
     ///
@@ -311,6 +312,7 @@ struct DirectXRenderPipelines {
     pyramid_down_pipeline: PipelineState<FilterParams>,
     pyramid_up_pipeline: PipelineState<FilterParams>,
     blit_pipeline: PipelineState<FilterParams>,
+    corners_pipeline: PipelineState<FilterParams>,
     composite_pipeline: PipelineState<FilterParams>,
     mask_pipeline: PipelineState<FilterParams>,
     shadow_pipeline: PipelineState<Shadow>,
@@ -435,9 +437,16 @@ impl D3D11Renderer {
             invalidate_devices,
             width: 1,
             height: 1,
+            corner_radius: 0.,
             skip_draws: false,
             frame_time: Instant::now(),
         })
+    }
+
+    /// Rounds the corners of what it draws from here on, in pixels. Only a window presented through
+    /// DirectComposition shows what is behind it there.
+    pub fn set_corner_radius(&mut self, radius: f32) {
+        self.corner_radius = radius;
     }
 
     /// Returns the atlas used to store sprites for this renderer.
@@ -1062,6 +1071,37 @@ impl D3D11Renderer {
         )
     }
 
+    /// Lets what is behind the window show around its corners.
+    fn round_corners(&mut self) -> Result<()> {
+        self.restore_frame(false)?;
+        let (device, device_context, _, batch_params) = self.pipeline_handles()?;
+        let radius = self.corner_radius;
+        self.pipelines.corners_pipeline.update_buffer(
+            &device,
+            &device_context,
+            &[FilterParams {
+                radius,
+                end: [self.width as f32, self.height as f32],
+                ..FilterParams::default()
+            }],
+        )?;
+        // Between the corners there is nothing to take away.
+        let high = (radius.ceil() as u32).min(self.height);
+        for top in [0, self.height - high] {
+            self.set_scissor([0, top, self.width, high]);
+            self.pipelines.corners_pipeline.draw_range_with_texture(
+                &device_context,
+                None,
+                &[None],
+                &batch_params,
+                &[],
+                0,
+                1,
+            )?;
+        }
+        self.reset_scissor()
+    }
+
     /// Clamps a region to the target it is drawn into, shrunk to the blur step it runs at. Every
     /// texel the region touches is covered, so a blur level is written out to the frame's edge
     /// even where the region starts part way into a texel.
@@ -1434,6 +1474,9 @@ impl D3D11Renderer {
 
         if mirrored {
             self.blit_frame()?;
+        }
+        if self.corner_radius > 0. {
+            self.round_corners()?;
         }
 
         self.discard_depth_buffer();
@@ -2058,6 +2101,13 @@ impl DirectXRenderPipelines {
             1,
             create_blend_state_opaque(device)?,
         )?;
+        let corners_pipeline = PipelineState::new(
+            device,
+            "corners_pipeline",
+            ShaderModule::Corners,
+            1,
+            create_blend_state_keep(device)?,
+        )?;
         let composite_pipeline = PipelineState::new(
             device,
             "composite_pipeline",
@@ -2138,6 +2188,7 @@ impl DirectXRenderPipelines {
             pyramid_down_pipeline,
             pyramid_up_pipeline,
             blit_pipeline,
+            corners_pipeline,
             composite_pipeline,
             mask_pipeline,
             shadow_pipeline,
@@ -2937,6 +2988,25 @@ fn create_blend_state_backdrop(device: &ID3D11Device) -> Result<ID3D11BlendState
     }
 }
 
+/// Keeps as much of what is there as the shader says.
+#[inline]
+fn create_blend_state_keep(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+    let mut desc = D3D11_BLEND_DESC::default();
+    desc.RenderTarget[0].BlendEnable = true.into();
+    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ZERO;
+    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
+    desc.RenderTarget[0].DestBlend = D3D11_BLEND_SRC_ALPHA;
+    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_SRC_ALPHA;
+    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    unsafe {
+        let mut state = None;
+        device.CreateBlendState(&desc, Some(&mut state))?;
+        Ok(state.unwrap())
+    }
+}
+
 /// Blur and blit passes own every pixel they touch.
 #[inline]
 fn create_blend_state_opaque(device: &ID3D11Device) -> Result<ID3D11BlendState> {
@@ -3238,6 +3308,7 @@ pub(crate) mod shader_resources {
         PyramidUp,
         Blit,
         Mask,
+        Corners,
         Quad,
         OpaqueQuad,
         Shadow,
@@ -3293,6 +3364,8 @@ pub(crate) mod shader_resources {
             (ShaderModule::Blit, ShaderStage::Fragment) => compiled_shader!("blit_ps"),
             (ShaderModule::Mask, ShaderStage::Vertex) => compiled_shader!("mask_vs"),
             (ShaderModule::Mask, ShaderStage::Fragment) => compiled_shader!("mask_ps"),
+            (ShaderModule::Corners, ShaderStage::Vertex) => compiled_shader!("corners_vs"),
+            (ShaderModule::Corners, ShaderStage::Fragment) => compiled_shader!("corners_ps"),
             (ShaderModule::Quad, ShaderStage::Vertex) => compiled_shader!("quad_vs"),
             (ShaderModule::Quad, ShaderStage::Fragment) => compiled_shader!("quad_ps"),
             (ShaderModule::OpaqueQuad, ShaderStage::Vertex) => compiled_shader!("opaque_quad_vs"),

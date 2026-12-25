@@ -102,6 +102,10 @@ impl WindowsWindowInner {
             WM_CREATE => self.handle_create_msg(handle),
             WM_MOVE => self.handle_move_msg(handle, lparam),
             WM_SIZE => self.handle_size_msg(wparam, lparam),
+            WM_WINDOWPOSCHANGED => {
+                self.update_shadow();
+                None
+            }
             WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(lparam),
             WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
             WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
@@ -337,6 +341,7 @@ impl WindowsWindowInner {
 
     fn handle_destroy_msg(&self) -> Option<isize> {
         self.destroyed.set(true);
+        self.drop_shadow();
         // Windows also destroys owned windows when their owner is destroyed.
         self.unregister();
         let callback = { self.state.callbacks.close.take() };
@@ -788,6 +793,10 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        if self.rounded_corners().is_some() {
+            // The window has no frame but what it draws.
+            return Some(0);
+        }
         if !self.hide_title_bar || self.state.is_fullscreen() || wparam.0 == 0 {
             return None;
         }
@@ -891,7 +900,7 @@ impl WindowsWindowInner {
         let is_maximized = self.state.is_maximized();
         let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
         self.state.scale_factor.set(new_scale_factor);
-        self.state.border_offset.update(handle).log_err();
+        self.update_border_offset().log_err();
 
         if let Some(direct_manipulation) = &self.state.direct_manipulation {
             direct_manipulation.set_scale_factor(new_scale_factor);
@@ -1024,6 +1033,17 @@ impl WindowsWindowInner {
         };
 
         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
+        if self.rounded_corners().is_some() {
+            let mut client = RECT::default();
+            unsafe { GetClientRect(handle, &mut client) }.log_err();
+            let edge = (6. * self.state.scale_factor.get()).round() as i32;
+            return self
+                .is_resizable
+                .then(|| hit_edge(cursor_point, client, edge))
+                .flatten()
+                .map(|hit| hit as isize)
+                .or(drag_area);
+        }
         if self.is_resizable
             && !self.state.is_maximized()
             && 0 <= cursor_point.y
@@ -1236,7 +1256,7 @@ impl WindowsWindowInner {
     ) -> Option<isize> {
         if wparam.0 != 0 {
             self.state.click_state.system_update(wparam.0);
-            self.state.border_offset.update(handle).log_err();
+            self.update_border_offset().log_err();
             // system settings may emit a window message which wants to take the refcell self.state, so drop it
 
             self.system_settings().update(wparam.0);
@@ -1305,6 +1325,7 @@ impl WindowsWindowInner {
         if wparam.0 != self.validation_number {
             return None;
         }
+        self.update_shadow();
         self.report_visibility();
         Some(0)
     }
@@ -1832,6 +1853,23 @@ pub(crate) fn current_capslock() -> Capslock {
 // borders on Windows:
 // - SM_CXSIZEFRAME: The resize handle.
 // - SM_CXPADDEDBORDER: Additional border space that isn't part of the resize handle.
+/// The side or corner of a window without a frame that `at` would resize it by.
+fn hit_edge(at: POINT, client: RECT, edge: i32) -> Option<u32> {
+    let [left, right] = [at.x < client.left + edge, at.x >= client.right - edge];
+    let [top, bottom] = [at.y < client.top + edge, at.y >= client.bottom - edge];
+    Some(match (top, bottom, left, right) {
+        (true, _, true, _) => HTTOPLEFT,
+        (true, _, _, true) => HTTOPRIGHT,
+        (_, true, true, _) => HTBOTTOMLEFT,
+        (_, true, _, true) => HTBOTTOMRIGHT,
+        (true, ..) => HTTOP,
+        (_, true, ..) => HTBOTTOM,
+        (_, _, true, _) => HTLEFT,
+        (_, _, _, true) => HTRIGHT,
+        _ => return None,
+    })
+}
+
 fn get_frame_thicknessx(dpi: u32) -> i32 {
     let resize_frame_thickness = unsafe { GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) };
     let padding_thickness = unsafe { GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) };

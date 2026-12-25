@@ -16,6 +16,7 @@ mod system_settings;
 mod util;
 mod vsync;
 mod window;
+mod window_shadow;
 mod wrapper;
 
 pub(crate) use clipboard::*;

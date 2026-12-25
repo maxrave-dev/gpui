@@ -1704,6 +1704,18 @@ FilterVertexOutput mask_vertex(uint vertex_id: SV_VertexID) {
     return filter_vertex_impl(vertex_id);
 }
 
+FilterVertexOutput corners_vertex(uint vertex_id: SV_VertexID) {
+    return filter_vertex_impl(vertex_id);
+}
+
+// How much of the window is kept where its corners are rounded by `radius`, with `end` where it ends.
+float4 corners_fragment(FilterVertexOutput input): SV_Target {
+    FilterParams window = filter_params[batch_start_index];
+    float2 corner = abs(input.position.xy - 0.5 * window.end) - 0.5 * window.end + window.radius;
+    float distance = length(max(corner, 0.0)) + min(max(corner.x, corner.y), 0.0) - window.radius;
+    return saturate(0.5 - distance);
+}
+
 // How much of a texel wide footprint centred at `at`, in texels, lies within `start..end` on
 // both axes. Nothing lies past the frame's edges, so every blur pass weighs its taps by this and
 // divides by the weight it kept, with `start..end` as the texels of the texture it reads that hold

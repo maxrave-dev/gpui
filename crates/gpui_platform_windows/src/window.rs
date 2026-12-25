@@ -30,6 +30,7 @@ use windows::{
 
 use crate::direct_manipulation::DirectManipulationHandler;
 use crate::graphics::{GraphicsRenderer, GraphicsSession};
+use crate::window_shadow::WindowShadow;
 use crate::*;
 use gpui::*;
 
@@ -113,6 +114,10 @@ pub(crate) struct WindowsWindowInner {
     pub(crate) platform_window_handle: HWND,
     pub(crate) parent_hwnd: Option<HWND>,
     windows_build_number: u32,
+    /// Set for a window that rounds its own corners, and so has none of the system's frame around it.
+    pub(crate) corner_radius: Option<Pixels>,
+    shadow: RefCell<Option<WindowShadow>>,
+    topmost: bool,
 }
 
 impl WindowsWindowState {
@@ -309,7 +314,56 @@ impl WindowsWindowInner {
             system_settings: WindowsSystemSettings::new(),
             parent_hwnd: context.parent_hwnd,
             windows_build_number: context.windows_build_number,
+            corner_radius: context.corner_radius,
+            shadow: RefCell::new(None),
+            topmost: context.topmost,
         }))
+    }
+
+    /// The radius in pixels of the corners the window has now. One that fills the screen has none.
+    pub(crate) fn rounded_corners(&self) -> Option<f32> {
+        let radius = self.corner_radius?;
+        (!self.state.is_fullscreen() && !self.state.is_maximized())
+            .then(|| f32::from(radius) * self.state.scale_factor.get())
+    }
+
+    pub(crate) fn update_shadow(&self) {
+        if self.corner_radius.is_none() {
+            return;
+        }
+        let Ok(mut shadow) = self.shadow.try_borrow_mut() else {
+            return;
+        };
+        match self
+            .rounded_corners()
+            .filter(|_| is_window_presentable(self.hwnd))
+        {
+            Some(radius) => {
+                if shadow.is_none() {
+                    *shadow = WindowShadow::new(self.topmost).log_err();
+                }
+                if let Some(shadow) = shadow.as_ref() {
+                    shadow.follow(self.hwnd, radius, self.state.scale_factor.get());
+                }
+            }
+            None => {
+                if let Some(shadow) = shadow.as_ref() {
+                    shadow.hide();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn drop_shadow(&self) {
+        self.shadow.borrow_mut().take();
+    }
+
+    /// Measures what the system puts around the window, which is nothing where the window rounds its own corners.
+    pub(crate) fn update_border_offset(&self) -> Result<()> {
+        if self.corner_radius.is_some() {
+            return Ok(());
+        }
+        self.state.border_offset.update(self.hwnd)
     }
 
     fn toggle_fullscreen(self: &Rc<Self>) {
@@ -443,6 +497,8 @@ struct WindowCreateContext {
     graphics: GraphicsSession,
     draw_coordinator: Rc<DrawCoordinator>,
     parent_hwnd: Option<HWND>,
+    corner_radius: Option<Pixels>,
+    topmost: bool,
 }
 
 impl WindowsWindow {
@@ -529,6 +585,11 @@ impl WindowsWindow {
             dwexstyle |= WS_EX_NOREDIRECTIONBITMAP;
         }
 
+        // Windows 11 rounds corners by itself. Without DirectComposition nothing shows through them.
+        let corner_radius = params.frame_radius.filter(|_| {
+            hide_title_bar && windows_build_number < 22000 && graphics.uses_direct_composition()
+        });
+
         let hinstance = get_module_handle();
         let display = if let Some(display_id) = params.display_id {
             WindowsDisplay::new(display_id)
@@ -560,6 +621,8 @@ impl WindowsWindow {
             graphics,
             draw_coordinator,
             parent_hwnd,
+            corner_radius,
+            topmost: params.kind == WindowKind::Floating,
         };
         let creation_result = unsafe {
             CreateWindowExW(
@@ -590,7 +653,10 @@ impl WindowsWindow {
         if params.kind == WindowKind::PopUp {
             hide_dwm_border(hwnd, windows_build_number);
         }
-        this.state.border_offset.update(hwnd)?;
+        if corner_radius.is_some() {
+            hide_dwm_frame(hwnd);
+        }
+        this.update_border_offset()?;
         let placement =
             retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;
         if params.show {
@@ -1072,9 +1138,9 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        self.state
-            .renderer
-            .borrow_mut()
+        let mut renderer = self.state.renderer.borrow_mut();
+        renderer.set_corner_radius(self.inner.rounded_corners().unwrap_or(0.));
+        renderer
             .draw(scene, self.state.background_appearance.get())
             .log_err();
     }
@@ -1550,7 +1616,7 @@ pub(crate) fn window_from_hwnd(hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
     }
 }
 
-fn get_module_handle() -> HMODULE {
+pub(crate) fn get_module_handle() -> HMODULE {
     unsafe {
         let mut h_module = std::mem::zeroed();
         GetModuleHandleExW(
@@ -1687,6 +1753,20 @@ fn hide_dwm_border(hwnd: HWND, windows_build_number: u32) {
             DWMWA_BORDER_COLOR,
             &color as *const _ as *const _,
             std::mem::size_of_val(&color) as u32,
+        )
+        .log_err();
+    }
+}
+
+/// Takes away the line and the shadow the system draws around a window, both of which have square corners.
+fn hide_dwm_frame(hwnd: HWND) {
+    let policy = DWMNCRP_DISABLED;
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY,
+            &policy as *const _ as *const _,
+            std::mem::size_of_val(&policy) as u32,
         )
         .log_err();
     }

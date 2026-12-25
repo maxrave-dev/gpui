@@ -53,6 +53,10 @@ mod unavailable {
             match *self {}
         }
 
+        pub(crate) fn set_corner_radius(&mut self, _radius: f32) {
+            match *self {}
+        }
+
         pub(crate) fn draw(
             &mut self,
             _scene: &Scene,
