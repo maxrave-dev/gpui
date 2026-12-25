@@ -65,7 +65,8 @@ pub struct WindowsWindowState {
     pub last_reported_capslock: Cell<Option<Capslock>>,
     pub hovered: Cell<bool>,
     pub last_visibility: Cell<Option<WindowVisibility>>,
-    pub direct_manipulation: DirectManipulationHandler,
+    /// Only touchpad scrolling needs it, and not every system that runs Windows programs has it.
+    pub direct_manipulation: Option<DirectManipulationHandler>,
 
     pub(crate) renderer: RefCell<GraphicsRenderer>,
     /// Set when the next `draw_window` call must be treated as a forced
@@ -160,7 +161,8 @@ impl WindowsWindowState {
         let initial_placement = None;
 
         let direct_manipulation = DirectManipulationHandler::new(hwnd, scale_factor)
-            .context("initializing Direct Manipulation")?;
+            .context("initializing Direct Manipulation")
+            .log_err();
 
         Ok(Self {
             origin: Cell::new(origin),
@@ -515,6 +517,10 @@ impl WindowsWindow {
                 WS_EX_DLGMODALFRAME
             } else {
                 WS_EX_APPWINDOW
+            } | if params.kind == WindowKind::Floating {
+                WS_EX_TOPMOST
+            } else {
+                WINDOW_EX_STYLE::default()
             };
 
             (dwexstyle, dwstyle)
