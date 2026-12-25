@@ -1081,7 +1081,13 @@ impl MacWindow {
                     style_mask |= NSWindowStyleMask::NonactivatingPanel;
                     msg_send![PANEL_CLASS, alloc]
                 }
-                WindowKind::Floating | WindowKind::Dialog => {
+                WindowKind::Floating => {
+                    // Only a panel that leaves the application in front as it is shows over one in full screen, and
+                    // the system looks at this as the panel is made.
+                    style_mask |= NSWindowStyleMask::NonactivatingPanel;
+                    msg_send![PANEL_CLASS, alloc]
+                }
+                WindowKind::Dialog => {
                     msg_send![PANEL_CLASS, alloc]
                 }
             };
@@ -1306,14 +1312,17 @@ impl MacWindow {
             match kind {
                 WindowKind::Normal | WindowKind::Floating => {
                     if kind == WindowKind::Floating {
-                        // Let the window float keep above normal windows.
+                        // Let the window float keep above normal windows, those of the application in front, of
+                        // every Space and in full screen included: a panel hides with its own application otherwise.
                         let _: () = msg_send![native_window, setLevel: NSFloatingWindowLevel];
-                        let _: () = msg_send![native_window, setAcceptsMouseMovedEvents: Bool::YES];
+                        let _: () = msg_send![native_window, setHidesOnDeactivate: Bool::NO];
+                        let _: () = msg_send![native_window, setCollectionBehavior: NSWindowCollectionBehavior::CanJoinAllSpaces
+                                | NSWindowCollectionBehavior::FullScreenAuxiliary];
                     } else {
                         let _: () = msg_send![native_window, setLevel: NSNormalWindowLevel];
-                        let _: () = msg_send![native_window, setAcceptsMouseMovedEvents: Bool::NO];
-                        add_mouse_tracking_area(tracking_view);
                     }
+                    let _: () = msg_send![native_window, setAcceptsMouseMovedEvents: Bool::NO];
+                    add_mouse_tracking_area(tracking_view);
 
                     if let Some(tabbing_identifier) = tabbing_identifier {
                         let tabbing_id = ns_string(tabbing_identifier.as_str());
