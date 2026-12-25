@@ -3068,6 +3068,11 @@ pub struct WindowOptions {
     /// Window minimum size
     pub window_min_size: Option<Size<Pixels>>,
 
+    /// Has the platform round the corners of a window without a frame of the system's by this much, and lay a
+    /// shadow around it, outside of what is drawn in it. It goes while the window is maximized, fullscreen or at an
+    /// edge of the screen. X11 only, with [`WindowDecorations::Client`].
+    pub frame_radius: Option<Pixels>,
+
     /// Whether to use client or server-side decorations on X11 and Wayland.
     /// The platform may ignore requests it cannot satisfy.
     pub window_decorations: Option<WindowDecorations>,
@@ -3143,6 +3148,10 @@ pub struct WindowParams {
 
     pub window_min_size: Option<Size<Pixels>>,
 
+    /// The radius of the corners the platform gives the window, see [`WindowOptions::frame_radius`]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(dead_code))]
+    pub frame_radius: Option<Pixels>,
+
     #[cfg(target_os = "macos")]
     pub tabbing_identifier: Option<String>,
 
@@ -3211,6 +3220,7 @@ impl Default for WindowOptions {
             icon: None,
             app_id: None,
             window_min_size: None,
+            frame_radius: None,
             window_decorations: None,
             tabbing_identifier: None,
             use_display_p3: false,

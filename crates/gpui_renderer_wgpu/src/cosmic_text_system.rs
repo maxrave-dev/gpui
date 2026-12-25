@@ -717,7 +717,9 @@ impl CosmicTextSystemState {
             .swash_scale_context
             .builder(font_ref)
             .size(pixel_size * params.scale_factor)
-            .hint(params.hinted)
+            // Fonts made for paper lose more than they gain on the grid: at 12 pixels the dot of an "i" of Poppins runs into
+            // its stem, and "Official" reads "Offlclal".
+            .hint(false)
             .normalized_coords(&loaded_font.wght_coords)
             .build();
 

@@ -1934,6 +1934,41 @@ fn fs_blit(input: BlurVarying) -> @location(0) vec4<f32> {
     return textureLoad(t_sprite, vec2<i32>(input.position.xy), 0);
 }
 
+// How much of what a blur of `sigma` spreads from an edge is still there at `distance` past it.
+fn edge_shade(distance: f32, sigma: f32) -> f32 {
+    return 1.0 / (1.0 + exp(1.7 * distance / sigma));
+}
+
+// Copies the frame into a window that is larger than it, with rounded corners and over a shadow. The
+// blur's `direction` holds the room around the frame and the radius of its corners, its `radius`
+// how many pixels a logical one is, and its `reach` ends where the window does.
+@fragment
+fn fs_framed_blit(input: BlurVarying) -> @location(0) vec4<f32> {
+    let frame = load_blur(0u);
+    let room = frame.direction.x;
+    let radius = frame.direction.y;
+    let unit = frame.radius;
+    let size = frame.reach.zw - 2.0 * room;
+    let at = input.position.xy - room;
+    // How far outside of the frame this is, or of the frame moved down by `drop`.
+    let corner = abs(at - 0.5 * size) - 0.5 * size + radius;
+    let distance = length(max(corner, vec2<f32>(0.0))) + min(max(corner.x, corner.y), 0.0) - radius;
+    let low = abs(at - vec2<f32>(0.0, 2.0 * unit) - 0.5 * size) - 0.5 * size + radius;
+    let dropped = length(max(low, vec2<f32>(0.0))) + min(max(low.x, low.y), 0.0) - radius;
+    let inside = saturate(0.5 - distance);
+    var color = vec4<f32>(0.0);
+    if (inside > 0.0) {
+        let texel = clamp(at, vec2<f32>(0.0), size - 1.0);
+        color = textureLoad(t_sprite, vec2<i32>(texel), 0) * inside;
+    }
+    // A line around the frame, what lies close to it and what reaches further.
+    let line = 0.08 * saturate(unit + 0.5 - distance);
+    let near = 0.12 * edge_shade(distance - 2.0 * unit, 1.5 * unit);
+    let far = 0.12 * edge_shade(dropped - 4.0 * unit, 5.0 * unit);
+    let shadow = 1.0 - (1.0 - line) * (1.0 - near) * (1.0 - far);
+    return color + vec4<f32>(0.0, 0.0, 0.0, shadow * (1.0 - inside));
+}
+
 // --- layer masks --- //
 
 // The most taps a side `mask_sample` takes across one pixel of a shrunk layer.

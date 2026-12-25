@@ -3,14 +3,14 @@ use x11rb::connection::RequestConnection;
 
 use crate::linux::X11ClientStatePtr;
 use gpui::{
-    AnyWindowHandle, Bounds, Decorations, DevicePixels, ForegroundExecutor, GpuSpecs, Modifiers,
-    Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
-    Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, ScaledPixels, Scene, Size,
-    Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
-    WindowDecorations, WindowKind, WindowParams, WindowVisibility, popup::PopupNotSupportedError,
-    px,
+    AnyWindowHandle, Bounds, Decorations, DevicePixels, FileDropEvent, ForegroundExecutor,
+    GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
+    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
+    ResizeEdge, ScaledPixels, Scene, Size, Tiling, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControlArea, WindowDecorations, WindowKind, WindowParams, WindowVisibility,
+    popup::PopupNotSupportedError, px,
 };
-use gpui_renderer_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig};
+use gpui_renderer_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig, WindowFrame};
 
 use gpui_util::{ResultExt, collections::FxHashSet, maybe};
 use raw_window_handle as rwh;
@@ -20,6 +20,9 @@ use x11rb::{
     errors::ConnectionError,
     properties::{WmHints, WmSizeHints},
     protocol::{
+        present::{self, ConnectionExt as _},
+        randr::ConnectionExt as _,
+        shape::{self, ConnectionExt as _},
         sync,
         xinput::{self, ConnectionExt as _},
         xproto::{self, ClientMessageEvent, ConnectionExt, TranslateCoordinatesReply},
@@ -36,6 +39,7 @@ use std::{
     ptr::NonNull,
     rc::Rc,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES};
@@ -73,6 +77,7 @@ x11rb::atom_manager! {
         _NET_WM_STATE_FULLSCREEN,
         _NET_WM_STATE_HIDDEN,
         _NET_WM_STATE_FOCUSED,
+        _NET_WM_STATE_ABOVE,
         _NET_ACTIVE_WINDOW,
         _NET_WM_SYNC_REQUEST,
         _NET_WM_SYNC_REQUEST_COUNTER,
@@ -101,6 +106,97 @@ fn query_render_extent(
         width: DevicePixels(reply.width as i32),
         height: DevicePixels(reply.height as i32),
     })
+}
+
+/// How far the shadow of a window reaches on every side whose frame the renderer draws.
+const SHADOW: Pixels = px(24.);
+
+fn shadow_room(scale_factor: f32) -> u32 {
+    (f32::from(SHADOW) * scale_factor).round() as u32
+}
+
+/// Tells the window manager and the server which part of the window is its shadow: it neither counts as the window nor
+/// takes the clicks meant for what lies behind it.
+fn set_shadow_extents(
+    xcb: &XCBConnection,
+    x_window: xproto::Window,
+    atoms: &XcbAtoms,
+    room: u32,
+    size: Size<DevicePixels>,
+) {
+    check_reply(
+        || "X11 ChangeProperty for _GTK_FRAME_EXTENTS failed.",
+        xcb.change_property32(
+            xproto::PropMode::REPLACE,
+            x_window,
+            atoms._GTK_FRAME_EXTENTS,
+            xproto::AtomEnum::CARDINAL,
+            &[room; 4],
+        ),
+    )
+    .log_err();
+    let side = |whole: DevicePixels| (whole.0 - 2 * room as i32).max(1) as u16;
+    let content = xproto::Rectangle {
+        x: room as i16,
+        y: room as i16,
+        width: side(size.width),
+        height: side(size.height),
+    };
+    check_reply(
+        || "X11 ShapeRectangles for the input of the window failed.",
+        xcb.shape_rectangles(
+            shape::SO::SET,
+            shape::SK::INPUT,
+            xproto::ClipOrdering::UNSORTED,
+            x_window,
+            0,
+            0,
+            &[content],
+        ),
+    )
+    .log_err();
+}
+
+/// The least and the largest size of the window, its shadow included.
+fn set_size_hints(
+    xcb: &XCBConnection,
+    x_window: xproto::Window,
+    min_size: Option<Size<Pixels>>,
+    max_side: u32,
+    room: u32,
+) -> anyhow::Result<()> {
+    let around = 2 * room as i32;
+    let mut size_hints = WmSizeHints::new();
+    size_hints.min_size = min_size.map(|size| {
+        let side = |side: Pixels| f32::from(side) as i32 + around;
+        (side(size.width), side(size.height))
+    });
+    size_hints.max_size = Some((max_side as i32, max_side as i32));
+    check_reply(
+        || format!("X11 change of WM_SIZE_HINTS failed. max_size: {max_side:?}"),
+        size_hints.set_normal_hints(xcb, x_window),
+    )
+}
+
+/// An input with its position counted from `by` further down and to the right.
+fn from_inside(mut input: PlatformInput, by: Pixels) -> PlatformInput {
+    let position = match &mut input {
+        PlatformInput::MouseDown(event) => &mut event.position,
+        PlatformInput::MouseUp(event) => &mut event.position,
+        PlatformInput::MouseMove(event) => &mut event.position,
+        PlatformInput::MouseExited(event) => &mut event.position,
+        PlatformInput::Scroll(event) => &mut event.position,
+        PlatformInput::Pinch(event) => &mut event.position,
+        PlatformInput::FileDrop(
+            FileDropEvent::Entered { position, .. }
+            | FileDropEvent::Pending { position }
+            | FileDropEvent::Submit { position },
+        ) => position,
+        _ => return input,
+    };
+    position.x -= by;
+    position.y -= by;
+    input
 }
 
 fn resize_edge_to_moveresize(edge: ResizeEdge) -> u32 {
@@ -296,12 +392,56 @@ pub struct X11WindowState {
     edge_constraints: Option<EdgeConstraints>,
     pub handle: AnyWindowHandle,
     last_insets: [u32; 4],
+    /// The radius of the corners of a window whose frame the renderer draws.
+    frame_radius: Option<Pixels>,
+    /// The room its shadow has on every side now, in device pixels. It is part of the X window, and of `bounds`.
+    room: u32,
+    min_size: Option<Size<Pixels>>,
     accesskit_adapter: Option<accesskit_unix::Adapter>,
 }
 
 impl X11WindowState {
     fn is_transparent(&self) -> bool {
         self.background_appearance != WindowBackgroundAppearance::Opaque
+            || self.frame_radius.is_some()
+    }
+
+    /// The room for a shadow the window has as it stands.
+    fn fitting_room(&self) -> u32 {
+        let tiled = (self.edge_constraints.as_ref())
+            .is_some_and(|edges| edges.to_tiling() != Tiling::default());
+        let fills = self.fullscreen || self.maximized_vertical || self.maximized_horizontal;
+        match self.frame_radius {
+            Some(_) if !tiled && !fills => shadow_room(self.scale_factor),
+            _ => 0,
+        }
+    }
+
+    fn frame(&self) -> Option<WindowFrame> {
+        let corner_radius = f32::from(self.frame_radius?) * self.scale_factor;
+        (self.room > 0).then_some(WindowFrame {
+            room: self.room,
+            corner_radius,
+            scale: self.scale_factor,
+        })
+    }
+
+    /// The room for the shadow in logical pixels.
+    fn inset(&self) -> Pixels {
+        px(self.room as f32 / self.scale_factor)
+    }
+
+    /// Where the window is without its shadow.
+    fn content_bounds(&self) -> Bounds<Pixels> {
+        let inset = self.inset();
+        let Bounds { origin, size } = self.bounds;
+        Bounds {
+            origin: Point::new(origin.x + inset, origin.y + inset),
+            size: Size {
+                width: (size.width - inset * 2.).max(px(1.)),
+                height: (size.height - inset * 2.).max(px(1.)),
+            },
+        }
     }
 
     fn update_transparency(&mut self) {
@@ -324,6 +464,48 @@ pub(crate) struct X11WindowStatePtr {
     xcb: Rc<XCBConnection>,
     pub(crate) x_window: xproto::Window,
     pub(crate) frame_demand: Rc<FrameDemand>,
+    pub(crate) frame_in_flight: Rc<FrameInFlight>,
+}
+
+/// The frame XWayland has not come to yet. It gets to a window that nobody sees, on another workspace or under
+/// another window, once a second. Drawing on regardless uses up the swapchain, and waiting for an image of it holds
+/// up this thread, and with it every other window of the app. An X server of its own shows every window at full pace.
+#[derive(Default)]
+pub(crate) struct FrameInFlight {
+    /// Whether XWayland is there to be asked.
+    pub(crate) counted: Cell<bool>,
+    sent: Cell<Option<Instant>>,
+    msc: Cell<u64>,
+}
+
+impl FrameInFlight {
+    /// A frame that is seen has its turn within this time.
+    const SEEN: Duration = Duration::from_millis(100);
+    /// An answer that takes longer never comes.
+    const LOST: Duration = Duration::from_secs(3);
+    const LOOK_AGAIN: Duration = Duration::from_millis(1);
+
+    /// A frame goes out. Gives the refresh of the screen to ask for so that XWayland, which answers one refresh
+    /// early, does so once the frame has had its turn.
+    fn send(&self, now: Instant) -> u64 {
+        self.sent.set(Some(now));
+        self.msc.get() + 2
+    }
+
+    pub(crate) fn show(&self, msc: u64) {
+        self.sent.set(None);
+        self.msc.set(msc);
+    }
+
+    /// How long the next frame has to wait before it asks again, if it has to.
+    pub(crate) fn wait(&self, now: Instant, refresh_rate: Duration) -> Option<Duration> {
+        let waited = now.duration_since(self.sent.get()?);
+        (waited < Self::LOST).then_some(if waited < Self::SEEN {
+            Self::LOOK_AGAIN
+        } else {
+            refresh_rate
+        })
+    }
 }
 
 /// Tracks whether a window has requested a frame, so its refresh loop can stop while it's idle.
@@ -562,6 +744,12 @@ impl X11WindowState {
             bounds.size.width = 800.into();
             bounds.size.height = 600.into();
         }
+        let frame_radius = (params.frame_radius).filter(|_| client_side_decorations_supported);
+        let room = frame_radius.map_or(0, |_| shadow_room(scale_factor));
+        bounds.origin.x.0 -= room as i32;
+        bounds.origin.y.0 -= room as i32;
+        bounds.size.width.0 += 2 * room as i32;
+        bounds.size.height.0 += 2 * room as i32;
 
         check_reply(
             || {
@@ -656,14 +844,28 @@ impl X11WindowState {
                 )?;
             }
 
-            if params.kind == WindowKind::Floating || params.kind == WindowKind::Dialog {
+            // As on macOS a floating window stays over those of every app. It belongs to none of its own either: a
+            // window manager raises the parent along with it.
+            if params.kind == WindowKind::Floating {
+                check_reply(
+                    || "X11 ChangeProperty32 keeping a floating window above failed.",
+                    xcb.change_property32(
+                        xproto::PropMode::REPLACE,
+                        x_window,
+                        atoms._NET_WM_STATE,
+                        xproto::AtomEnum::ATOM,
+                        &[atoms._NET_WM_STATE_ABOVE],
+                    ),
+                )?;
+            }
+
+            if params.kind == WindowKind::Dialog {
                 if let Some(parent_window) = parent_window.as_ref().map(|w| w.x_window) {
-                    // WM_TRANSIENT_FOR hint indicating the main application window. For floating windows, we set
-                    // a parent window (WM_TRANSIENT_FOR) such that the window manager knows where to
-                    // place the floating window in relation to the main window.
+                    // WM_TRANSIENT_FOR hint indicating the main application window, such that the window manager
+                    // knows where to place the dialog in relation to it.
                     // https://specifications.freedesktop.org/wm-spec/1.4/ar01s05.html
                     check_reply(
-                        || "X11 ChangeProperty32 setting WM_TRANSIENT_FOR for floating window failed.",
+                        || "X11 ChangeProperty32 setting WM_TRANSIENT_FOR for dialog window failed.",
                         xcb.change_property32(
                             xproto::PropMode::REPLACE,
                             x_window,
@@ -803,7 +1005,7 @@ impl X11WindowState {
                     // decorations, since those seem to work on X11 even without `true` here.
                     // If the window appearance changes, then the renderer will get updated
                     // too
-                    transparent: false,
+                    transparent: frame_radius.is_some(),
                     preferred_present_mode: None,
                 };
                 WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?
@@ -814,21 +1016,16 @@ impl X11WindowState {
             // Set max window size hints based on the GPU's maximum texture dimension.
             // This prevents the window from being resized larger than what the GPU can render.
             let max_texture_size = renderer.max_texture_size();
-            let mut size_hints = WmSizeHints::new();
-            if let Some(size) = params.window_min_size {
-                size_hints.min_size =
-                    Some((f32::from(size.width) as i32, f32::from(size.height) as i32));
-            }
-            size_hints.max_size = Some((max_texture_size as i32, max_texture_size as i32));
-            check_reply(
-                || {
-                    format!(
-                        "X11 change of WM_SIZE_HINTS failed. max_size: {:?}",
-                        max_texture_size
-                    )
-                },
-                size_hints.set_normal_hints(xcb, x_window),
+            set_size_hints(
+                xcb,
+                x_window,
+                params.window_min_size,
+                max_texture_size,
+                room,
             )?;
+            if room > 0 {
+                set_shadow_extents(xcb, x_window, atoms, room, bounds.size);
+            }
 
             if let Some(image) = params.icon {
                 // https://specifications.freedesktop.org/wm-spec/1.4/ar01s05.html#id-1.6.13
@@ -855,7 +1052,7 @@ impl X11WindowState {
 
             let display = Rc::new(X11Display::new(xcb, scale_factor, x_screen_index)?);
 
-            Ok(Self {
+            let mut state = Self {
                 parent,
                 children: FxHashSet::default(),
                 client,
@@ -885,10 +1082,18 @@ impl X11WindowState {
                 decorations: WindowDecorations::Server,
                 last_insets: [0, 0, 0, 0],
                 edge_constraints: None,
+                frame_radius,
+                room,
+                min_size: params.window_min_size,
                 accesskit_adapter: None,
                 counter_id: sync_request_counter,
                 last_sync_counter: None,
-            })
+            };
+            let frame = state.frame();
+            if let Some(renderer) = &mut state.renderer {
+                renderer.set_frame(frame);
+            }
+            Ok(state)
         });
 
         if setup_result.is_err() {
@@ -903,7 +1108,7 @@ impl X11WindowState {
     }
 
     fn content_size(&self) -> Size<Pixels> {
-        self.bounds.size
+        self.content_bounds().size
     }
 }
 
@@ -939,6 +1144,42 @@ impl Drop for X11Window {
         let this_ptr = self.0.clone();
         executor.spawn(async move { this_ptr.close() }).detach();
     }
+}
+
+/// XWayland before 23.1 has no extension to know it by, only the names it gives the screens.
+fn has_xwayland_outputs(xcb: &XCBConnection, x_window: xproto::Window) -> bool {
+    let Some(resources) = xcb
+        .randr_get_screen_resources_current(x_window)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+    else {
+        return false;
+    };
+    resources.outputs.iter().any(|output| {
+        xcb.randr_get_output_info(*output, resources.config_timestamp)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some_and(|info| info.name.starts_with(b"XWAYLAND"))
+    })
+}
+
+/// Asks XWayland to tell when a frame of the window has had its turn. False under any other X server.
+fn select_shown_frames(xcb: &XCBConnection, x_window: xproto::Window) -> bool {
+    let has = |extension| matches!(xcb.extension_information(extension), Ok(Some(_)));
+    if !has(present::X11_EXTENSION_NAME) || !has("XWAYLAND") && !has_xwayland_outputs(xcb, x_window)
+    {
+        return false;
+    }
+    xcb.generate_id()
+        .map_err(anyhow::Error::from)
+        .and_then(|id| {
+            check_reply(
+                || "X11 PresentSelectInput failed.",
+                xcb.present_select_input(id, x_window, present::EventMask::COMPLETE_NOTIFY),
+            )
+        })
+        .log_err()
+        .is_some()
 }
 
 enum WmHintPropertyState {
@@ -989,7 +1230,11 @@ impl X11Window {
             xcb: xcb.clone(),
             x_window,
             frame_demand: Rc::new(FrameDemand::default()),
+            frame_in_flight: Rc::new(FrameInFlight::default()),
         };
+        ptr.frame_in_flight
+            .counted
+            .set(select_shown_frames(xcb, x_window));
 
         let state = ptr.state.borrow_mut();
         ptr.set_wm_properties(state)?;
@@ -1029,13 +1274,14 @@ impl X11Window {
         position: Point<Pixels>,
     ) -> anyhow::Result<TranslateCoordinatesReply> {
         let state = self.0.state.borrow();
+        let inset = state.inset();
         get_reply(
             || "X11 TranslateCoordinates failed.",
             self.0.xcb.translate_coordinates(
                 self.0.x_window,
                 state.x_root_window,
-                (f32::from(position.x) * state.scale_factor) as i16,
-                (f32::from(position.y) * state.scale_factor) as i16,
+                (f32::from(position.x + inset) * state.scale_factor) as i16,
+                (f32::from(position.y + inset) * state.scale_factor) as i16,
             ),
         )
     }
@@ -1096,13 +1342,38 @@ impl X11WindowStatePtr {
         if event.atom == state.atoms._NET_WM_STATE {
             let was_fullscreen = state.fullscreen;
             self.set_wm_properties(state)?;
-            if self.state.borrow().fullscreen != was_fullscreen {
+            let reframed = self.update_frame();
+            if self.state.borrow().fullscreen != was_fullscreen || reframed {
                 self.notify_resize();
             }
         } else if event.atom == state.atoms._GTK_EDGE_CONSTRAINTS {
             self.set_edge_constraints(state)?;
+            if self.update_frame() {
+                self.notify_resize();
+            }
         }
         Ok(())
+    }
+
+    /// Gives the shadow its room, or takes it away, once the window fills the screen or stops doing so. The window
+    /// manager then changes the size of the window. Says whether there was anything to do.
+    fn update_frame(&self) -> bool {
+        let mut state = self.state.borrow_mut();
+        let room = state.fitting_room();
+        if state.room == room {
+            return false;
+        }
+        state.room = room;
+        let size = state.bounds.size.to_device_pixels(state.scale_factor);
+        set_shadow_extents(&self.xcb, self.x_window, &state.atoms, room, size);
+        let (frame, min_size) = (state.frame(), state.min_size);
+        if let Some(renderer) = &mut state.renderer {
+            renderer.set_frame(frame);
+            let max_side = renderer.max_texture_size();
+            set_size_hints(&self.xcb, self.x_window, min_size, max_side, room).log_err();
+        }
+        xcb_flush(&self.xcb);
+        true
     }
 
     fn set_edge_constraints(
@@ -1245,6 +1516,7 @@ impl X11WindowStatePtr {
         if self.is_blocked() {
             return;
         }
+        let input = from_inside(input, self.state.borrow().inset());
         let callback = self.callbacks.borrow_mut().input.take();
         if let Some(mut fun) = callback {
             let result = fun(input.clone());
@@ -1335,7 +1607,12 @@ impl X11WindowStatePtr {
             let mut state = self.state.borrow_mut();
             state.input_handler = Some(input_handler);
         };
-        bounds.map(|b| b.scale(scale_factor))
+        let inset = self.state.borrow().inset();
+        bounds.map(|mut bounds| {
+            bounds.origin.x += inset;
+            bounds.origin.y += inset;
+            bounds.scale(scale_factor)
+        })
     }
 
     pub fn set_bounds(&self, bounds: Bounds<i32>) -> anyhow::Result<()> {
@@ -1357,6 +1634,9 @@ impl X11WindowStatePtr {
             let gpu_size = query_render_extent(&self.xcb, self.x_window)?;
             if let Some(renderer) = &mut state.renderer {
                 renderer.update_drawable_size(gpu_size);
+            }
+            if is_resize && state.frame_radius.is_some() {
+                set_shadow_extents(&self.xcb, self.x_window, &state.atoms, state.room, gpu_size);
             }
             let result = (is_resize, state.content_size(), state.scale_factor);
             if let Some(value) = state.last_sync_counter.take() {
@@ -1459,7 +1739,7 @@ impl PlatformWindow for X11Window {
     }
 
     fn bounds(&self) -> Bounds<Pixels> {
-        self.0.state.borrow().bounds
+        self.0.state.borrow().content_bounds()
     }
 
     fn is_maximized(&self) -> bool {
@@ -1469,18 +1749,18 @@ impl PlatformWindow for X11Window {
     fn window_bounds(&self) -> WindowBounds {
         let state = self.0.state.borrow();
         if self.is_maximized() {
-            WindowBounds::Maximized(state.bounds)
+            WindowBounds::Maximized(state.content_bounds())
         } else {
-            WindowBounds::Windowed(state.bounds)
+            WindowBounds::Windowed(state.content_bounds())
         }
     }
 
     fn inner_window_bounds(&self) -> WindowBounds {
         let state = self.0.state.borrow();
         if self.is_maximized() {
-            WindowBounds::Maximized(state.bounds)
+            WindowBounds::Maximized(state.content_bounds())
         } else {
-            let mut bounds = state.bounds;
+            let mut bounds = state.content_bounds();
             let [left, right, top, bottom] = state.last_insets;
 
             let [left, right, top, bottom] = [
@@ -1509,8 +1789,8 @@ impl PlatformWindow for X11Window {
     fn resize(&mut self, size: Size<Pixels>) {
         let state = self.0.state.borrow();
         let size = size.to_device_pixels(state.scale_factor);
-        let width = size.width.0 as u32;
-        let height = size.height.0 as u32;
+        let width = size.width.0 as u32 + 2 * state.room;
+        let height = size.height.0 as u32 + 2 * state.room;
 
         check_reply(
             || {
@@ -1549,10 +1829,10 @@ impl PlatformWindow for X11Window {
         )
         .log_err()
         .map_or(Point::new(Pixels::ZERO, Pixels::ZERO), |reply| {
-            let scale_factor = self.0.state.borrow().scale_factor;
+            let state = self.0.state.borrow();
             Point::new(
-                px(reply.win_x as f32 / scale_factor),
-                px(reply.win_y as f32 / scale_factor),
+                px(reply.win_x as f32 / state.scale_factor) - state.inset(),
+                px(reply.win_y as f32 / state.scale_factor) - state.inset(),
             )
         })
     }
@@ -1850,6 +2130,15 @@ impl PlatformWindow for X11Window {
         if renderer.needs_redraw() {
             inner.force_render_after_recovery = true;
         }
+
+        if self.0.frame_in_flight.counted.get() {
+            let due = self.0.frame_in_flight.send(Instant::now());
+            self.0
+                .xcb
+                .present_notify_msc(self.0.x_window, 0, due, 1, 0)
+                .log_err();
+            xcb_flush(&self.0.xcb);
+        }
     }
 
     fn can_release_idle_gpu_memory(&self) -> bool {
@@ -2049,9 +2338,11 @@ impl PlatformWindow for X11Window {
         }
     }
 
-    fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+    fn update_ime_position(&self, mut bounds: Bounds<Pixels>) {
         let state = self.0.state.borrow();
         let client = state.client.clone();
+        bounds.origin.x += state.inset();
+        bounds.origin.y += state.inset();
         drop(state);
         client.update_ime_position(bounds);
     }
@@ -2090,15 +2381,15 @@ impl PlatformWindow for X11Window {
     fn a11y_update_window_bounds(&self) {
         let mut state = self.0.state.borrow_mut();
         let scale = state.scale_factor;
-        let bounds = state.bounds;
+        let bounds = state.content_bounds();
 
         let x = f32::from(bounds.origin.x);
         let y = f32::from(bounds.origin.y);
         let width = f32::from(bounds.size.width);
         let height = f32::from(bounds.size.height);
 
-        // AccessKit node coordinates are relative to the X11 window origin,
-        // including any client-side decoration inset laid out by GPUI.
+        // AccessKit node coordinates are relative to where GPUI starts to draw,
+        // including any client-side decoration inset it lays out itself.
         let outer = accesskit::Rect {
             x0: (x * scale) as f64,
             y0: (y * scale) as f64,
@@ -2142,8 +2433,27 @@ impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
 
 #[cfg(test)]
 mod tests {
-    use super::FrameDemand;
-    use std::time::Duration;
+    use super::{FrameDemand, FrameInFlight};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_window_draws_its_next_frame_once_the_one_before_had_its_turn() {
+        let refresh_rate = Duration::from_millis(16);
+        let frame = FrameInFlight::default();
+        let start = Instant::now();
+        let wait = |millis| frame.wait(start + Duration::from_millis(millis), refresh_rate);
+
+        assert_eq!(wait(0), None);
+        assert_eq!(frame.send(start), 2);
+        assert_eq!(wait(16), Some(FrameInFlight::LOOK_AGAIN));
+        frame.show(500);
+        assert_eq!(wait(17), None);
+        assert_eq!(frame.send(start), 502);
+
+        // Out of sight an answer takes a second, and one that never comes does not stop the window.
+        assert_eq!(wait(900), Some(refresh_rate));
+        assert_eq!(wait(3000), None);
+    }
 
     #[test]
     fn frame_demand_wakes_only_a_parked_refresh_loop() {

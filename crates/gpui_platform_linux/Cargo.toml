@@ -123,6 +123,8 @@ x11rb = { version = "0.13.1", features = [
     "resource_manager",
     "sync",
     "dri3",
+    "present",
+    "shape",
 ], optional = true }
 # WARNING: If you change this, you must also publish a new version of zed-xim to crates.io
 xim = { features = [

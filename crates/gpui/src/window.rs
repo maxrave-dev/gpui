@@ -2343,6 +2343,7 @@ impl Window {
             window_background,
             app_id,
             window_min_size,
+            frame_radius,
             window_decorations,
             #[cfg_attr(
                 not(any(target_os = "linux", target_os = "freebsd")),
@@ -2392,6 +2393,7 @@ impl Window {
                 show,
                 display_id,
                 window_min_size,
+                frame_radius,
                 app_id: app_id.clone(),
                 icon,
                 #[cfg(target_os = "macos")]

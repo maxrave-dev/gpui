@@ -33,7 +33,7 @@ use x11rb::{
         AtomEnum, ChangeWindowAttributesAux, ClientMessageData, ClientMessageEvent,
         ConnectionExt as _, EventMask, Visibility,
     },
-    protocol::{Event, dri3, randr, render, xinput, xkb, xproto},
+    protocol::{Event, dri3, present, randr, render, xinput, xkb, xproto},
     resource_manager::Database,
     wrapper::ConnectionExt as _,
     xcb_ffi::XCBConnection,
@@ -399,6 +399,7 @@ impl X11Connection {
         xcb_connection.prefetch_extension_information(randr::X11_EXTENSION_NAME)?;
         xcb_connection.prefetch_extension_information(render::X11_EXTENSION_NAME)?;
         xcb_connection.prefetch_extension_information(xinput::X11_EXTENSION_NAME)?;
+        xcb_connection.prefetch_extension_information(present::X11_EXTENSION_NAME)?;
 
         // Announce to X server that XInput up to 2.4 is supported.
         // Version 2.4 is needed for gesture events (GesturePinchBegin/Update/End).
@@ -912,6 +913,13 @@ impl X11Client {
                     window_ref.is_mapped = true;
                 }
                 handle_visibility_changed(state, event.window);
+            }
+            Event::PresentCompleteNotify(event) => {
+                if event.kind == present::CompleteKind::NOTIFY_MSC {
+                    let state = self.0.borrow();
+                    let window_ref = state.windows.get(&event.window)?;
+                    window_ref.frame_in_flight.show(event.msc);
+                }
             }
             Event::VisibilityNotify(event) => {
                 let mut state = self.0.borrow_mut();
@@ -2129,6 +2137,10 @@ impl X11ClientState {
             .windows
             .get(&x_window)
             .map(|window| window.window.frame_demand.clone());
+        let in_flight = self
+            .windows
+            .get(&x_window)
+            .map(|window| window.window.frame_in_flight.clone());
         if let Some(demand) = &demand {
             demand.parked.set(false);
         }
@@ -2137,12 +2149,20 @@ impl X11ClientState {
             .insert_source(calloop::timer::Timer::immediate(), {
                 let this = self.this.clone();
                 move |mut instant, (), _| {
-                    if let Some(demand) = &demand {
-                        demand.wanted.set(false);
-                    }
                     let Some(client) = this.get_client() else {
                         return calloop::timer::TimeoutAction::Drop;
                     };
+                    if let Some(wait) = in_flight
+                        .as_ref()
+                        .and_then(|frame| frame.wait(Instant::now(), refresh_rate))
+                    {
+                        let xcb_connection = client.0.borrow().xcb_connection.clone();
+                        client.process_x11_events(&xcb_connection).log_err();
+                        return calloop::timer::TimeoutAction::ToDuration(wait);
+                    }
+                    if let Some(demand) = &demand {
+                        demand.wanted.set(false);
+                    }
                     let xcb_connection = {
                         let mut state = client.0.borrow_mut();
                         let xcb_connection = state.xcb_connection.clone();

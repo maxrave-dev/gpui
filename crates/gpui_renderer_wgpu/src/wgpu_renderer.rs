@@ -177,6 +177,7 @@ struct WgpuPipelines {
     /// adapter that takes them from a texture has none and always blurs through the pyramid.
     soft_backdrops: Option<wgpu::RenderPipeline>,
     blit: wgpu::RenderPipeline,
+    framed_blit: wgpu::RenderPipeline,
     composite: wgpu::RenderPipeline,
     masked: wgpu::RenderPipeline,
     /// Composites a layer blurred across only, running the gaussian down on the way.
@@ -350,6 +351,16 @@ struct BlurParams {
     /// The part of the frame the pass reads, as left, top, right and bottom in frame pixels.
     /// Taps past it drop out, as they do past the frame's edges.
     reach: [f32; 4],
+}
+
+/// What a window that has no frame of the system's shows around what is drawn in it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowFrame {
+    /// The room for the shadow on every side, in device pixels. It is part of the surface, and not of the scene.
+    pub room: u32,
+    pub corner_radius: f32,
+    /// How many device pixels a logical one is.
+    pub scale: f32,
 }
 
 /// The area an open layer is composited through and the part of the frame its blur reads.
@@ -918,6 +929,7 @@ pub struct WgpuRenderer {
     observed_error_generation: u64,
     last_surface_error: Option<String>,
     needs_redraw: bool,
+    frame: Option<WindowFrame>,
 }
 
 impl WgpuRenderer {
@@ -1181,6 +1193,7 @@ impl WgpuRenderer {
             observed_error_generation: 0,
             last_surface_error: None,
             needs_redraw: false,
+            frame: None,
         })
     }
 }
@@ -1656,6 +1669,19 @@ impl WgpuRendererCore {
             &layouts.instances,
             Some(&layouts.texture),
             wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(opaque_target.clone())],
+            false,
+            &shader_module,
+        );
+
+        let framed_blit = create_pipeline(
+            "framed_blit",
+            "vs_blur",
+            "fs_framed_blit",
+            &layouts.globals,
+            &layouts.instances,
+            Some(&layouts.texture),
+            wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(opaque_target)],
             false,
             &shader_module,
@@ -1865,6 +1891,7 @@ impl WgpuRendererCore {
             pyramid_up,
             soft_backdrops,
             blit,
+            framed_blit,
             composite,
             masked,
             blurred,
@@ -2556,6 +2583,15 @@ impl WgpuRenderer {
         }
     }
 
+    /// Has the scene drawn smaller than the surface from now on, with rounded corners and over a shadow. The surface has
+    /// to let what lies behind it through: [`Self::update_transparency`].
+    pub fn set_frame(&mut self, frame: Option<WindowFrame>) {
+        if self.frame != frame {
+            self.frame = frame;
+            self.discard_held_frame();
+        }
+    }
+
     #[allow(dead_code)]
     pub fn viewport_size(&self) -> Size<DevicePixels> {
         Size {
@@ -2748,9 +2784,14 @@ impl WgpuRenderer {
         gpui::frame_stats::record(gpui::frame_stats::Phase::Acquire, acquire_start);
         // The acquired texture is the authority on frame dimensions; the surface
         // configuration is only a request.
+        // While the window is being resized the surface can be smaller than its frame.
+        let window_frame = self
+            .frame
+            .filter(|around| frame.texture.width().min(frame.texture.height()) > 2 * around.room);
+        let around = window_frame.map_or(0, |around| 2 * around.room as i32);
         let size = Size {
-            width: DevicePixels(frame.texture.width() as i32),
-            height: DevicePixels(frame.texture.height() as i32),
+            width: DevicePixels(frame.texture.width() as i32 - around),
+            height: DevicePixels(frame.texture.height() as i32 - around),
         };
         let frame_view = frame
             .texture
@@ -2762,6 +2803,7 @@ impl WgpuRenderer {
             &frame_view,
             size,
             wgpu::Color::TRANSPARENT,
+            window_frame,
             None,
         ) {
             log::error!("{error:#}");
@@ -2989,6 +3031,7 @@ impl WgpuRendererCore {
         target_view: &wgpu::TextureView,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
+        window_frame: Option<WindowFrame>,
         queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
         anyhow::ensure!(
@@ -3049,6 +3092,7 @@ impl WgpuRendererCore {
             target_view,
             clear_color,
             overscanned,
+            window_frame,
             queries,
         )
         .inspect_err(|_| {
@@ -3065,6 +3109,7 @@ impl WgpuRendererCore {
         frame_view: &wgpu::TextureView,
         clear_color: wgpu::Color,
         overscanned: bool,
+        window_frame: Option<WindowFrame>,
         queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
         let mut instance_offset = 0;
@@ -3156,7 +3201,8 @@ impl WgpuRendererCore {
             .backdrop_plans
             .iter()
             .any(|planned| !matches!(planned.plan, backdrop_cache::Plan::Reuse { .. }))
-            || overscanned;
+            || overscanned
+            || window_frame.is_some();
         let main_view = match mirrored {
             true => self.filter_view(FilterTarget::Frame),
             false => frame_view.clone(),
@@ -3610,7 +3656,7 @@ impl WgpuRendererCore {
         // window cost it about as much as the blur that mirrored the frame, where a copy is a
         // plain memcpy. Only the window's part goes over, as with the blit.
         let copied = match (
-            mirrored && self.software,
+            mirrored && self.software && window_frame.is_none(),
             &self.resources.filter_targets.frame,
         ) {
             (true, Some(mirror)) if frame.usage().contains(wgpu::TextureUsages::COPY_DST) => {
@@ -3624,12 +3670,19 @@ impl WgpuRendererCore {
             _ => false,
         };
         if mirrored && !copied {
-            let plain = self.write_params(
-                "frame_blit_bind_group",
-                &mut instance_offset,
-                &BlurParams::default(),
-            )?;
-            let blit = self.resources().pipelines.blit.clone();
+            let params = window_frame.map_or_else(BlurParams::default, |around| BlurParams {
+                direction: [around.room as f32, around.corner_radius],
+                radius: around.scale,
+                level: 0,
+                reach: [0., 0., frame.width() as f32, frame.height() as f32],
+            });
+            let plain =
+                self.write_params("frame_blit_bind_group", &mut instance_offset, &params)?;
+            let pipelines = &self.resources().pipelines;
+            let blit = match window_frame {
+                Some(_) => pipelines.framed_blit.clone(),
+                None => pipelines.blit.clone(),
+            };
             self.fullscreen_pass(
                 &mut encoder,
                 "frame_blit",
@@ -5739,7 +5792,7 @@ impl WgpuRenderer {
         self.state = RendererState::Released;
         self.atlas.handle_device_lost(context);
 
-        let is_bgr = self.is_bgr;
+        let (is_bgr, frame) = (self.is_bgr, self.frame);
         *self = Self::new_internal(
             Some(gpu_context.clone()),
             context,
@@ -5750,6 +5803,7 @@ impl WgpuRenderer {
             self.atlas.clone(),
         )?;
         self.set_subpixel_layout(is_bgr);
+        self.frame = frame;
 
         log::info!("GPU recovery complete");
         Ok(())
@@ -6147,9 +6201,15 @@ impl WgpuHeadlessRenderer {
             _ = time_on_gpu;
             None
         };
-        let result =
-            self.core
-                .render_frame(scene, &texture, &view, size, wgpu::Color::BLACK, queries);
+        let result = self.core.render_frame(
+            scene,
+            &texture,
+            &view,
+            size,
+            wgpu::Color::BLACK,
+            None,
+            queries,
+        );
         #[cfg(feature = "bench-support")]
         if result.is_err() && recorded_frame {
             if let Some(profiler) = &mut self.gpu_frame_profiler {
