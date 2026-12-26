@@ -621,7 +621,8 @@ impl WgpuContext {
     /// 2. Compositor GPU match — the GPU the display server is rendering on
     /// 3. Device type (Discrete > Integrated > Other > Virtual > Cpu).
     ///    "Other" ranks above "Virtual" because OpenGL seems to count as "Other".
-    /// 4. Backend — prefer Vulkan/Metal/Dx12 over GL/etc.
+    /// 4. Backend — prefer Vulkan/Metal/Dx12 over GL/etc., but a software Vulkan that cannot
+    ///    show its frames comes after GL.
     #[cfg(not(target_family = "wasm"))]
     fn sort_adapters(
         adapters: &mut [wgpu::Adapter],
@@ -655,6 +656,12 @@ impl WgpuContext {
                 wgpu::DeviceType::Cpu => 4,
             };
             let backend_priority: u8 = match info.backend {
+                wgpu::Backend::Vulkan
+                    if info.device_type == wgpu::DeviceType::Cpu
+                        && shows_nothing_on_x11(&info.driver_info) =>
+                {
+                    2
+                }
                 wgpu::Backend::Vulkan | wgpu::Backend::Metal | wgpu::Backend::Dx12 => 0,
                 _ => 1,
             };
@@ -802,9 +809,24 @@ fn parse_pci_id(id: &str) -> anyhow::Result<u32> {
     u32::from_str_radix(id, 16).context("parsing PCI ID as hex")
 }
 
+/// Whether this is a Mesa older than 24.0.2, by the driver info of its software Vulkan ("Mesa 22.3.6 (LLVM 15.0.6)").
+/// Up to there it sends every frame to X11 as 24 bits deep, which the server refuses for our 32-bit windows, and the
+/// window stays invisible.
+#[cfg(not(target_family = "wasm"))]
+fn shows_nothing_on_x11(driver_info: &str) -> bool {
+    let Some(version) = driver_info.strip_prefix("Mesa ") else {
+        return false;
+    };
+    let mut numbers = version
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|number| number.parse::<u32>().unwrap_or(0));
+    let mut next = || numbers.next().unwrap_or(0);
+    [next(), next(), next()] < [24, 0, 2]
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DeviceErrorState, parse_pci_id};
+    use super::{DeviceErrorState, parse_pci_id, shows_nothing_on_x11};
 
     #[test]
     fn device_errors_are_observed_independently() {
@@ -863,5 +885,24 @@ mod tests {
             parse_pci_id(&format!("{:#x}", 0x1234)).unwrap(),
             parse_pci_id(&format!("{:#X}", 0x1234)).unwrap(),
         );
+    }
+
+    #[test]
+    fn only_a_mesa_before_24_0_2_shows_nothing_on_x11() {
+        for old in [
+            "Mesa 22.3.6 (LLVM 15.0.6)",
+            "Mesa 23.2.1-1ubuntu3.1~22.04.3 (LLVM 15.0.7)",
+            "Mesa 24.0.1",
+        ] {
+            assert!(shows_nothing_on_x11(old), "{old}");
+        }
+        for good in [
+            "Mesa 24.0.2 (LLVM 17.0.6)",
+            "Mesa 24.1.0",
+            "Mesa 25.0.7-2",
+            "",
+        ] {
+            assert!(!shows_nothing_on_x11(good), "{good}");
+        }
     }
 }

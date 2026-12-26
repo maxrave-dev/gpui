@@ -1597,7 +1597,7 @@ impl X11WindowStatePtr {
 
     pub fn get_ime_area(&self) -> Option<Bounds<ScaledPixels>> {
         let mut state = self.state.borrow_mut();
-        let scale_factor = state.scale_factor;
+        let (scale_factor, inset) = (state.scale_factor, state.inset());
         let mut bounds: Option<Bounds<Pixels>> = None;
         if let Some(mut input_handler) = state.input_handler.take() {
             drop(state);
@@ -1607,7 +1607,6 @@ impl X11WindowStatePtr {
             let mut state = self.state.borrow_mut();
             state.input_handler = Some(input_handler);
         };
-        let inset = self.state.borrow().inset();
         bounds.map(|mut bounds| {
             bounds.origin.x += inset;
             bounds.origin.y += inset;
