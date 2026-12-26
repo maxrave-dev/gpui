@@ -18,7 +18,7 @@ use x11rb::{
     connection::Connection,
     cookie::{Cookie, VoidCookie},
     errors::ConnectionError,
-    properties::{WmHints, WmSizeHints},
+    properties::{WmHints, WmSizeHints, WmSizeHintsSpecification},
     protocol::{
         present::{self, ConnectionExt as _},
         randr::ConnectionExt as _,
@@ -82,6 +82,7 @@ x11rb::atom_manager! {
         _NET_WM_SYNC_REQUEST,
         _NET_WM_SYNC_REQUEST_COUNTER,
         _NET_WM_BYPASS_COMPOSITOR,
+        _NET_WM_USER_TIME,
         _NET_WM_MOVERESIZE,
         _NET_WM_WINDOW_TYPE,
         _NET_WM_WINDOW_TYPE_NOTIFICATION,
@@ -157,16 +158,25 @@ fn set_shadow_extents(
     .log_err();
 }
 
-/// The least and the largest size of the window, its shadow included.
+/// The least and the largest size of the window, its shadow included, and where it opens if that is not left to the
+/// window manager.
 fn set_size_hints(
     xcb: &XCBConnection,
     x_window: xproto::Window,
     min_size: Option<Size<Pixels>>,
     max_side: u32,
     room: u32,
+    place: Option<Point<DevicePixels>>,
 ) -> anyhow::Result<()> {
     let around = 2 * room as i32;
     let mut size_hints = WmSizeHints::new();
+    size_hints.position = place.map(|place| {
+        (
+            WmSizeHintsSpecification::UserSpecified,
+            place.x.0,
+            place.y.0,
+        )
+    });
     size_hints.min_size = min_size.map(|size| {
         let side = |side: Pixels| f32::from(side) as i32 + around;
         (side(size.width), side(size.height))
@@ -750,6 +760,7 @@ impl X11WindowState {
         bounds.origin.y.0 -= room as i32;
         bounds.size.width.0 += 2 * room as i32;
         bounds.size.height.0 += 2 * room as i32;
+        let nudge = if params.focus { 2 } else { 0 };
 
         check_reply(
             || {
@@ -758,7 +769,7 @@ impl X11WindowState {
                     visual.depth,
                     x_window,
                     visual_set.root,
-                    bounds.origin.x.0 + 2,
+                    bounds.origin.x.0 + nudge,
                     bounds.origin.y.0,
                     bounds.size.width.0,
                     bounds.size.height.0
@@ -768,7 +779,7 @@ impl X11WindowState {
                 visual.depth,
                 x_window,
                 visual_set.root,
-                (bounds.origin.x.0 + 2) as i16,
+                (bounds.origin.x.0 + nudge) as i16,
                 bounds.origin.y.0 as i16,
                 bounds.size.width.0 as u16,
                 bounds.size.height.0 as u16,
@@ -840,6 +851,21 @@ impl X11WindowState {
                         atoms._NET_WM_WINDOW_TYPE,
                         xproto::AtomEnum::ATOM,
                         &[atoms._NET_WM_WINDOW_TYPE_NOTIFICATION],
+                    ),
+                )?;
+            }
+
+            // Time 0 is how a window says that nobody asked for it, and the window manager leaves the focus where it is.
+            // Such a window opens in exactly the place it names.
+            if !params.focus {
+                check_reply(
+                    || "X11 ChangeProperty32 for _NET_WM_USER_TIME failed.",
+                    xcb.change_property32(
+                        xproto::PropMode::REPLACE,
+                        x_window,
+                        atoms._NET_WM_USER_TIME,
+                        xproto::AtomEnum::CARDINAL,
+                        &[0],
                     ),
                 )?;
             }
@@ -1022,6 +1048,7 @@ impl X11WindowState {
                 params.window_min_size,
                 max_texture_size,
                 room,
+                (!params.focus).then_some(bounds.origin),
             )?;
             if room > 0 {
                 set_shadow_extents(xcb, x_window, atoms, room, bounds.size);
@@ -1370,7 +1397,7 @@ impl X11WindowStatePtr {
         if let Some(renderer) = &mut state.renderer {
             renderer.set_frame(frame);
             let max_side = renderer.max_texture_size();
-            set_size_hints(&self.xcb, self.x_window, min_size, max_side, room).log_err();
+            set_size_hints(&self.xcb, self.x_window, min_size, max_side, room, None).log_err();
         }
         xcb_flush(&self.xcb);
         true
