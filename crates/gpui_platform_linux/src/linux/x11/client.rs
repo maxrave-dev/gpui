@@ -46,8 +46,9 @@ use super::{
     ButtonOrScroll, ScrollDirection, X11Display, X11WindowStatePtr, XcbAtoms, XimCallbackEvent,
     XimHandler, button_or_scroll_from_event_detail, check_reply,
     clipboard::{self, Clipboard},
-    get_reply, get_valuator_axis_index, handle_connection_error, modifiers_from_state,
-    pressed_button_from_mask, xcb_flush,
+    get_reply, get_valuator_axis_index, handle_connection_error,
+    ibus::{Ibus, IbusEvent, Key},
+    modifiers_from_state, pressed_button_from_mask, xcb_flush,
 };
 
 use crate::linux::{
@@ -219,6 +220,11 @@ pub struct X11ClientState {
     pub(crate) keyboard_focused_window: Option<xproto::Window>,
     pub(crate) xkb: xkbc::State,
     keyboard_layout: LinuxKeyboardLayout,
+    /// The input method, when that is IBus. There is no XIM then.
+    ibus: Option<Rc<Ibus>>,
+    ibus_ready: bool,
+    /// Whether the word that is being made stays when it is left.
+    preedit_keeps: bool,
     pub(crate) ximc: Option<X11rbClient<Rc<XCBConnection>>>,
     pub(crate) xim_handler: Option<XimHandler>,
     pub modifiers: Modifiers,
@@ -290,6 +296,20 @@ impl X11ClientStatePtr {
             return;
         };
         let mut state = client.0.borrow_mut();
+        if let Some(ibus) = &state.ibus {
+            let focused = state.keyboard_focused_window;
+            let Some(window) = focused.and_then(|id| state.windows.get(&id)) else {
+                return;
+            };
+            let corner = window.window.outer_origin();
+            let side = |side: Pixels| (f32::from(side) * state.scale_factor).round() as i32;
+            return ibus.cursor([
+                side(corner.x + bounds.origin.x),
+                side(corner.y + bounds.origin.y),
+                side(bounds.size.width),
+                side(bounds.size.height),
+            ]);
+        }
         if state.composing || state.ximc.is_none() {
             return;
         }
@@ -505,7 +525,11 @@ impl X11Connection {
 
         let xcb_connection = Rc::new(xcb_connection);
 
-        let ximc = X11rbClient::init(Rc::clone(&xcb_connection), x_root_index, None).ok();
+        let input_method = input_method(&xcb_connection, root);
+        let speaks_ibus = input_method.as_deref() == Some("ibus");
+        let ximc = input_method.filter(|_| !speaks_ibus).and_then(|name| {
+            X11rbClient::init(Rc::clone(&xcb_connection), x_root_index, Some(&name)).ok()
+        });
         let xim_handler = if ximc.is_some() {
             Some(XimHandler::new())
         } else {
@@ -548,6 +572,9 @@ impl X11Connection {
                 keyboard_focused_window: None,
                 xkb: xkb_state,
                 keyboard_layout,
+                ibus: None,
+                ibus_ready: false,
+                preedit_keeps: false,
                 ximc,
                 xim_handler,
 
@@ -572,7 +599,10 @@ impl X11Connection {
             })
         })));
         // From here on, `Drop` removes whatever was registered if a later step fails.
-        connection.register_sources(&handle, background_executor)?;
+        connection.register_sources(&handle, background_executor.clone())?;
+        if speaks_ibus {
+            connection.connect_ibus(&handle, &background_executor)?;
+        }
         let xcb_connection = connection.0.0.borrow().xcb_connection.clone();
         xcb_flush(&xcb_connection);
         Ok(connection)
@@ -658,6 +688,112 @@ impl X11Client {
             }
         }));
         Ok(())
+    }
+
+    fn connect_ibus(
+        &self,
+        handle: &LoopHandle<'static, ()>,
+        executor: &gpui::BackgroundExecutor,
+    ) -> anyhow::Result<()> {
+        let (sender, events) = calloop::channel::channel();
+        let this = self.0.borrow().this.clone();
+        let token = handle
+            .insert_source(events, move |event, _, _| {
+                if let calloop::channel::Event::Msg(event) = event
+                    && let Some(client) = this.get_client()
+                {
+                    client.handle_ibus_event(event);
+                }
+            })
+            .map_err(|err| anyhow!("Failed to initialize the IBus event source: {err:?}"))?;
+        let mut state = self.0.borrow_mut();
+        state.registrations.push(token);
+        state.ibus = Some(Rc::new(Ibus::connect(sender, executor)));
+        Ok(())
+    }
+
+    fn handle_ibus_event(&self, event: IbusEvent) {
+        let window = || {
+            let focused = self.0.borrow().keyboard_focused_window?;
+            self.get_window(focused)
+        };
+        match event {
+            IbusEvent::Ready => self.0.borrow_mut().ibus_ready = true,
+            IbusEvent::Missing => {
+                let mut state = self.0.borrow_mut();
+                (state.ibus, state.ibus_ready, state.composing) = (None, false, false);
+                // Its bridge for X11 loses letters, which is better than none.
+                let connection = Rc::clone(&state.xcb_connection);
+                let (screen, focused) = (state.x_root_index, state.keyboard_focused_window);
+                state.ximc = X11rbClient::init(connection, screen, Some("ibus")).ok();
+                state.xim_handler = state.ximc.is_some().then(XimHandler::new);
+                if let (Some(handler), Some(window)) = (state.xim_handler.as_mut(), focused) {
+                    handler.window = window;
+                }
+            }
+            IbusEvent::Key { taken: true, .. } => {}
+            IbusEvent::Key { key, .. } => {
+                self.handle_event(if key.is_press {
+                    Event::KeyPress(key.event)
+                } else {
+                    Event::KeyRelease(key.event)
+                });
+            }
+            IbusEvent::Forward {
+                keycode,
+                state,
+                is_press,
+            } => {
+                let Some(focused) = self.0.borrow().keyboard_focused_window else {
+                    return;
+                };
+                let event = xproto::KeyPressEvent {
+                    detail: keycode,
+                    state: state.into(),
+                    event: focused,
+                    ..Default::default()
+                };
+                self.handle_event(if is_press {
+                    Event::KeyPress(event)
+                } else {
+                    Event::KeyRelease(event)
+                });
+            }
+            IbusEvent::Commit(text) => {
+                self.0.borrow_mut().composing = false;
+                if let Some(window) = window() {
+                    window.handle_ime_commit(text);
+                }
+            }
+            IbusEvent::Preedit { text, keeps } => {
+                let mut state = self.0.borrow_mut();
+                let was_composing = state.composing;
+                state.composing = !text.is_empty();
+                state.preedit_keeps = keeps;
+                drop(state);
+                // Nothing is hidden that was not there.
+                if (was_composing || !text.is_empty())
+                    && let Some(window) = window()
+                {
+                    window.handle_ime_preedit(text);
+                }
+            }
+        }
+    }
+
+    /// Leaves the word that is being made, as the input method wants it left.
+    fn leave_preedit(&self, window: &X11WindowStatePtr) {
+        let mut state = self.0.borrow_mut();
+        if !std::mem::take(&mut state.composing) {
+            return;
+        }
+        let keeps = state.preedit_keeps;
+        drop(state);
+        if keeps {
+            window.handle_ime_unmark();
+        } else {
+            window.handle_ime_delete();
+        }
     }
 
     pub(crate) fn has_windows(&self) -> bool {
@@ -765,6 +901,21 @@ impl X11Client {
 
             for event in events.into_iter() {
                 let mut state = self.0.borrow_mut();
+                if let Some(ibus) = state.ibus.clone().filter(|_| state.ibus_ready)
+                    && let Event::KeyPress(key) | Event::KeyRelease(key) = &event
+                    // It would keep the letters of a shortcut to itself.
+                    && let Some(window) = state.windows.get(&key.event)
+                    && window.window.takes_text()
+                {
+                    let keyboard = xkb_state_for_key_event(&state.xkb, key.state);
+                    let keysym = keyboard.key_get_one_sym(key.detail.into()).raw();
+                    ibus.key(Key {
+                        event: *key,
+                        is_press: matches!(event, Event::KeyPress(_)),
+                        keysym,
+                    });
+                    continue;
+                }
                 if !state.has_xim() {
                     drop(state);
                     self.handle_event(event);
@@ -834,6 +985,9 @@ impl X11Client {
     }
 
     pub fn enable_ime(&self) {
+        if let Some(ibus) = &self.0.borrow().ibus {
+            return ibus.focus(true);
+        }
         let mut state = self.0.borrow_mut();
         if !state.has_xim() {
             return;
@@ -1108,9 +1262,15 @@ impl X11Client {
                 }
                 state.pre_edit_text.take();
                 state.restore_cursor_after_hide();
+                let ibus = state.ibus.clone();
                 drop(state);
-                self.reset_ime();
-                window.handle_ime_delete();
+                if let Some(ibus) = ibus {
+                    self.leave_preedit(&window);
+                    ibus.focus(false);
+                } else {
+                    self.reset_ime();
+                    window.handle_ime_delete();
+                }
             }
             Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {
                 let mut state = self.0.borrow_mut();
@@ -1268,7 +1428,12 @@ impl X11Client {
                     px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
                 );
 
-                if state.composing && state.ximc.is_some() {
+                if let Some(ibus) = state.ibus.clone().filter(|_| state.composing) {
+                    drop(state);
+                    self.leave_preedit(&window);
+                    ibus.reset();
+                    state = self.0.borrow_mut();
+                } else if state.composing && state.ximc.is_some() {
                     drop(state);
                     self.reset_ime();
                     window.handle_ime_unmark();
@@ -1996,6 +2161,31 @@ impl X11Client {
             .map(|x_window| std::future::ready(Some(WindowIdentifier::from_xid(x_window))))
             .unwrap_or(std::future::ready(None))
     }
+}
+
+/// The input method that runs, by the name XIM has for it: what the user says it is, or the one that is there. Ubuntu
+/// says so no more under Wayland.
+fn input_method(xcb: &XCBConnection, root: xproto::Window) -> Option<String> {
+    let said = std::env::var("XMODIFIERS").ok();
+    if let Some((_, name)) = said.as_deref().and_then(|said| said.split_once("@im=")) {
+        return Some(name.split('@').next().unwrap_or(name).into());
+    }
+    let running = || -> anyhow::Result<Option<String>> {
+        let servers = xcb.intern_atom(false, b"XIM_SERVERS")?.reply()?.atom;
+        let servers = xcb.get_property(false, root, servers, AtomEnum::ATOM, 0, 64)?;
+        for server in servers.reply()?.value32().into_iter().flatten() {
+            // One that has gone stays on the list.
+            if xcb.get_selection_owner(server)?.reply()?.owner == x11rb::NONE {
+                continue;
+            }
+            let name = xcb.get_atom_name(server)?.reply()?.name;
+            if let Some(name) = name.strip_prefix(b"@server=") {
+                return Ok(Some(String::from_utf8(name.to_vec())?));
+            }
+        }
+        Ok(None)
+    };
+    running().log_err().flatten()
 }
 
 impl X11ClientState {

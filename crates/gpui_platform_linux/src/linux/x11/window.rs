@@ -1594,6 +1594,16 @@ impl X11WindowStatePtr {
         }
     }
 
+    /// Whether a text field has the focus.
+    pub(crate) fn takes_text(&self) -> bool {
+        self.state.borrow().input_handler.is_some()
+    }
+
+    /// The corner of the X11 window, its shadow included.
+    pub(crate) fn outer_origin(&self) -> Point<Pixels> {
+        self.state.borrow().bounds.origin
+    }
+
     pub fn handle_ime_unmark(&self) {
         if self.is_blocked() {
             return;
